@@ -76,7 +76,18 @@ const DEFAULT_SETTINGS: ConversionSettings = {
   pagesPerSection: 20,
   includeCover: true,
   removeTrailingInfo: true,
+  verticalMode: "ask",
+  scriptMode: "keep",
 };
+
+function requiredModelsFor(settings: ConversionSettings, analysis: PdfAnalysis | null): ModelKey[] {
+  const required: ModelKey[] = [];
+  if (settings.ocr && (settings.mode === "image" || analysis?.kind !== "text")) {
+    required.push(settings.ocrModel === "tiny" ? "ocr-tiny" : "ocr-mobile");
+  }
+  if (settings.layoutAnalysis && settings.mode !== "image") required.push("layout");
+  return required;
+}
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -177,6 +188,7 @@ function ModelCard({
   cache,
   required,
   preparing,
+  locked,
   onPrepare,
   onClear,
 }: {
@@ -187,6 +199,7 @@ function ModelCard({
   cache: ModelCacheInfo | null;
   required: boolean;
   preparing: boolean;
+  locked: boolean;
   onPrepare: () => void;
   onClear: () => void;
 }) {
@@ -208,11 +221,11 @@ function ModelCard({
           {cache === null ? "检查缓存中…" : cached ? `已缓存 · ${formatBytes(cache.bytes)}` : partial ? `已缓存 ${cache.entries} / ${cache.totalEntries} 项` : cache.supported ? "尚未缓存" : "当前浏览器不支持持久缓存"}
         </span>
         <div className="model-card-actions">
-          <button type="button" className="small-button" onClick={onPrepare} disabled={preparing || cached}>
+          <button type="button" className="small-button" onClick={onPrepare} disabled={preparing || cached || locked}>
             {preparing ? <LoaderCircle size={14} className="spin" /> : cached ? <Check size={14} /> : <Download size={14} />}
             {preparing ? "准备中" : cached ? "已就绪" : partial ? "继续下载" : "下载并缓存"}
           </button>
-          <button type="button" className="icon-button" aria-label={`清理${title}缓存`} onClick={onClear} disabled={!cache?.entries || preparing}>
+          <button type="button" className="icon-button" aria-label={`清理${title}缓存`} onClick={onClear} disabled={!cache?.entries || preparing || locked}>
             <Trash2 size={15} />
           </button>
         </div>
@@ -242,9 +255,14 @@ export default function App() {
   const [layoutCache, setLayoutCache] = useState<ModelCacheInfo | null>(null);
   const [preparingModel, setPreparingModel] = useState<ModelKey | null>(null);
   const [modelProgress, setModelProgress] = useState<{ message: string; percent: number | null } | null>(null);
+  const [autoPreparingModels, setAutoPreparingModels] = useState(false);
+  const [verticalPrompt, setVerticalPrompt] = useState<{ page: number; source: "analysis" | "ocr" } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const abortRef = useRef<AbortController | null>(null);
   const modelAbortRef = useRef<AbortController | null>(null);
+  const autoConvertAfterModelsRef = useRef(false);
+  const startConversionLockRef = useRef(false);
+  const verticalChoiceRef = useRef<{ resolve: (choice: "preserve" | "horizontal") => void; reject: (error: unknown) => void } | null>(null);
   const analysisRequestRef = useRef(0);
 
   const busy = phase === "analyzing" || phase === "converting";
@@ -269,6 +287,8 @@ export default function App() {
       if (event.key !== "Escape") return;
       setHelpOpen(false);
       if (modelOpen) {
+        autoConvertAfterModelsRef.current = false;
+        setAutoPreparingModels(false);
         modelAbortRef.current?.abort();
         setModelOpen(false);
       }
@@ -369,6 +389,11 @@ export default function App() {
   const reset = () => {
     abortRef.current?.abort();
     modelAbortRef.current?.abort();
+    autoConvertAfterModelsRef.current = false;
+    verticalChoiceRef.current?.reject(new DOMException("转换已取消", "AbortError"));
+    verticalChoiceRef.current = null;
+    setVerticalPrompt(null);
+    setAutoPreparingModels(false);
     analysisRequestRef.current += 1;
     setPhase("empty");
     setFile(null);
@@ -384,9 +409,9 @@ export default function App() {
     setModelProgress(null);
   };
 
-  const startConversion = async () => {
+  const runConversion = async (conversionSettings: ConversionSettings) => {
     if (!file || !analysis || busy) return;
-    if (!settings.title.trim()) {
+    if (!conversionSettings.title.trim()) {
       setError("请填写书籍标题。");
       return;
     }
@@ -399,17 +424,25 @@ export default function App() {
     try {
       const nextResult = await abortable(convertPdfToEpub(
         file,
-        { ...settings, title: settings.title.trim(), author: settings.author.trim() },
+        { ...conversionSettings, title: conversionSettings.title.trim(), author: conversionSettings.author.trim() },
         analysis,
         (progress) => {
           if (!controller.signal.aborted) setProgress(progress);
         },
         controller.signal,
+        (pageNumber) => new Promise<"preserve" | "horizontal">((resolve, reject) => {
+          verticalChoiceRef.current = { resolve, reject };
+          setVerticalPrompt({ page: pageNumber, source: "ocr" });
+          setProgress((current) => ({ ...current, message: `第 ${pageNumber} 页检测到竖版文字，等待选择排版方式` }));
+        }),
       ), controller.signal);
       setResult(nextResult);
       setDownloadUrl(URL.createObjectURL(nextResult.blob));
       setPhase("result");
     } catch (conversionError) {
+      verticalChoiceRef.current?.reject(conversionError);
+      verticalChoiceRef.current = null;
+      setVerticalPrompt(null);
       if (conversionError instanceof DOMException && conversionError.name === "AbortError") {
         setProgress({ ...INITIAL_PROGRESS, message: "已取消转换" });
         setPhase("ready");
@@ -422,8 +455,8 @@ export default function App() {
     }
   };
 
-  const prepareModel = async (kind: ModelKey): Promise<boolean> => {
-    if (preparingModel) return false;
+  const prepareModel = async (kind: ModelKey, conversionSettings: ConversionSettings = settings): Promise<boolean> => {
+    if (modelAbortRef.current) return false;
     const controller = new AbortController();
     modelAbortRef.current = controller;
     setPreparingModel(kind);
@@ -434,7 +467,7 @@ export default function App() {
     try {
       if (kind !== "layout") {
         const { createPaddleOcrEngine, disposeOcrEngine } = await import("./lib/ocr");
-        const engine = await createPaddleOcrEngine({ ...settings, ocrModel: ocrVariant }, (modelProgress) => {
+        const engine = await createPaddleOcrEngine({ ...conversionSettings, ocrModel: ocrVariant }, (modelProgress) => {
           if (controller.signal.aborted) return;
           setModelProgress({
             message: modelProgress.cached ? `飞桨 OCR ${modelLabel}模型已命中缓存` : `正在下载飞桨 OCR ${modelLabel}模型`,
@@ -471,21 +504,94 @@ export default function App() {
     }
   };
 
-  const prepareRequiredModels = async () => {
-    const required: ModelKey[] = [];
-    if (settings.ocr) required.push(settings.ocrModel === "tiny" ? "ocr-tiny" : "ocr-mobile");
-    if (settings.layoutAnalysis && settings.mode !== "image") required.push("layout");
+  const readModelCache = (kind: ModelKey) => kind === "layout"
+    ? getLayoutModelCacheInfo()
+    : getPaddleModelCacheInfo(kind === "ocr-tiny" ? "tiny" : "mobile");
+
+  const prepareRequiredModels = async (conversionSettings: ConversionSettings = settings): Promise<boolean> => {
+    const required = requiredModelsFor(conversionSettings, analysis);
     if (!required.length) {
       setModelCacheError("当前转换设置无需下载模型。");
-      return;
+      return true;
     }
     for (const kind of required) {
-      if (!await prepareModel(kind)) break;
+      const cache = await readModelCache(kind).catch(() => null);
+      if (cache?.complete) continue;
+      if (!await prepareModel(kind, conversionSettings)) return false;
+    }
+    return true;
+  };
+
+  const startConversion = async (verticalOverride?: "preserve" | "horizontal") => {
+    if (!file || !analysis || busy || autoPreparingModels || startConversionLockRef.current) return;
+    startConversionLockRef.current = true;
+    const requestId = analysisRequestRef.current;
+    try {
+      const conversionSettings: ConversionSettings = {
+        ...settings,
+        ...(verticalOverride ? { verticalMode: verticalOverride } : {}),
+      };
+      if (!conversionSettings.title.trim()) {
+        setError("请填写书籍标题。");
+        return;
+      }
+      if (!verticalOverride && analysis.hasVerticalText && conversionSettings.verticalMode === "ask") {
+        setVerticalPrompt({ page: 1, source: "analysis" });
+        return;
+      }
+      setError("");
+      const required = requiredModelsFor(conversionSettings, analysis);
+      const missing: ModelKey[] = [];
+      for (const kind of required) {
+        const cache = await readModelCache(kind).catch(() => null);
+        if (!cache?.complete) missing.push(kind);
+      }
+      if (requestId !== analysisRequestRef.current) return;
+      if (missing.length) {
+        autoConvertAfterModelsRef.current = true;
+        setAutoPreparingModels(true);
+        setModelOpen(true);
+        await refreshModelCache();
+        const ready = await prepareRequiredModels(conversionSettings);
+        if (requestId !== analysisRequestRef.current || !ready || !autoConvertAfterModelsRef.current) {
+          setAutoPreparingModels(false);
+          return;
+        }
+        autoConvertAfterModelsRef.current = false;
+        setAutoPreparingModels(false);
+        setModelOpen(false);
+      }
+      await runConversion(conversionSettings);
+    } finally {
+      startConversionLockRef.current = false;
+    }
+  };
+
+  const chooseVerticalMode = (choice: "preserve" | "horizontal") => {
+    const prompt = verticalPrompt;
+    if (!prompt) return;
+    setSettings((current) => ({ ...current, verticalMode: choice }));
+    setVerticalPrompt(null);
+    if (prompt.source === "analysis") {
+      void startConversion(choice);
+    } else {
+      verticalChoiceRef.current?.resolve(choice);
+      verticalChoiceRef.current = null;
+    }
+  };
+
+  const cancelVerticalChoice = () => {
+    const prompt = verticalPrompt;
+    setVerticalPrompt(null);
+    if (prompt?.source === "ocr") {
+      abortRef.current?.abort();
+      verticalChoiceRef.current?.reject(new DOMException("转换已取消", "AbortError"));
+      verticalChoiceRef.current = null;
     }
   };
 
   const clearModelCache = async (kind: ModelKey) => {
-    if (preparingModel) return;
+    if (modelAbortRef.current) return;
     setModelCacheError("");
     try {
       if (kind === "layout") await clearLayoutModelCache();
@@ -498,6 +604,8 @@ export default function App() {
   };
 
   const closeModelManager = () => {
+    autoConvertAfterModelsRef.current = false;
+    setAutoPreparingModels(false);
     modelAbortRef.current?.abort();
     setModelOpen(false);
   };
@@ -621,6 +729,7 @@ export default function App() {
               <span className="source-icon"><FileText size={19} /></span>
               <div className="source-name"><strong>{file?.name}</strong><span>{formatBytes(file?.size ?? 0)} · {analysis?.pageCount} 页</span></div>
               <span className={`kind-badge kind-${analysis?.kind}`}><span />{kindLabel}</span>
+              {analysis?.hasVerticalText && <span className="detected-note"><CheckCircle2 size={14} /> 已检测到竖版文字</span>}
               {analysis?.hasTrailingInfoPage && <span className="detected-note"><CheckCircle2 size={14} /> 已识别末尾来源说明页</span>}
             </div>
 
@@ -665,6 +774,15 @@ export default function App() {
                             : "提取 PDF 中的文字，生成可调整字号与字体大小的 EPUB。"
                           : "每页保留高清原图，OCR 文字作为隐藏的可搜索层。"}
                     </p>
+                  </div>
+
+                  <div className="settings-group">
+                    <SettingRow icon={<BookOpenText size={17} />} title="竖版书籍" description={analysis?.hasVerticalText ? "已检测到竖版文字，可选择保留或改为横排" : "检测到竖版书时默认每次询问"}>
+                      <div className="select-wrap compact"><select value={settings.verticalMode} onChange={(event) => updateSetting("verticalMode", event.target.value as ConversionSettings["verticalMode"])} disabled={busy} aria-label="竖版书籍处理方式"><option value="ask">每次询问</option><option value="preserve">保留竖版</option><option value="horizontal">改为横版</option></select><ChevronDown size={14} /></div>
+                    </SettingRow>
+                    <SettingRow icon={<Languages size={17} />} title="简繁文字转换" description="使用本地 OpenCC 词典转换正文、标题与作者">
+                      <div className="select-wrap compact"><select value={settings.scriptMode} onChange={(event) => updateSetting("scriptMode", event.target.value as ConversionSettings["scriptMode"])} disabled={busy} aria-label="简繁文字转换"><option value="keep">保持原文</option><option value="simplified">转为简体</option><option value="traditional">转为繁体</option></select><ChevronDown size={14} /></div>
+                    </SettingRow>
                   </div>
 
                   {settings.mode !== "image" && (
@@ -754,7 +872,7 @@ export default function App() {
                       <div><span><Database size={15} /> 模型</span><strong>{requiredModelCount ? `${requiredModelCount} 项 · 约 ${estimatedDownloadMb.toFixed(1)} MB` : "无需下载"}</strong></div>
                     </div>
                     <button type="button" className="model-summary-button" onClick={() => setModelOpen(true)}><CloudDownload size={15} /> 管理模型下载与缓存 <ArrowUpRight size={14} /></button>
-                    <button type="button" className="primary-button convert-button" onClick={() => void startConversion()} data-testid="convert-button"><Sparkles size={17} /> 开始转换 <ArrowRight size={17} /></button>
+                    <button type="button" className="primary-button convert-button" onClick={() => void startConversion()} disabled={autoPreparingModels} data-testid="convert-button"><Sparkles size={17} /> {autoPreparingModels ? "正在准备模型" : "开始转换"} <ArrowRight size={17} /></button>
                     <span className="action-footnote"><LockKeyhole size={13} /> PDF 不会离开当前设备</span>
                   </div>
                 )}
@@ -791,6 +909,7 @@ export default function App() {
               <button type="button" className="modal-close" aria-label="关闭模型管理" onClick={closeModelManager}><X size={19} /></button>
             </div>
             <p className="drawer-intro">所有模型均随开源仓库发布，并从站点的 <code>/models/</code> 目录加载。可分别准备 OCR 与版面模型，不会上传你的 PDF。</p>
+            {autoPreparingModels && <div className="auto-prepare-note"><Sparkles size={16} /><span>正在为本次转换准备所需模型，完成后将自动开始转换。</span></div>}
             {modelCacheLoading && <div className="cache-loading"><LoaderCircle size={15} className="spin" /> 正在检查本地缓存…</div>}
             {modelCacheError && <div className="drawer-error" role="alert"><AlertTriangle size={15} />{modelCacheError}</div>}
             <div className="model-list">
@@ -802,6 +921,7 @@ export default function App() {
                 cache={ocrTinyCache}
                 required={needsOcr && settings.ocrModel === "tiny"}
                 preparing={preparingModel === "ocr-tiny"}
+                locked={autoPreparingModels}
                 onPrepare={() => void prepareModel("ocr-tiny")}
                 onClear={() => void clearModelCache("ocr-tiny")}
               />
@@ -813,6 +933,7 @@ export default function App() {
                 cache={ocrMobileCache}
                 required={needsOcr && settings.ocrModel === "mobile"}
                 preparing={preparingModel === "ocr-mobile"}
+                locked={autoPreparingModels}
                 onPrepare={() => void prepareModel("ocr-mobile")}
                 onClear={() => void clearModelCache("ocr-mobile")}
               />
@@ -824,6 +945,7 @@ export default function App() {
                 cache={layoutCache}
                 required={needsLayout}
                 preparing={preparingModel === "layout"}
+                locked={autoPreparingModels}
                 onPrepare={() => void prepareModel("layout")}
                 onClear={() => void clearModelCache("layout")}
               />
@@ -835,11 +957,35 @@ export default function App() {
               </div>
             )}
             <div className="drawer-actions">
-              <button type="button" className="primary-button" onClick={() => void prepareRequiredModels()} disabled={Boolean(preparingModel) || !requiredModelCount}><CloudDownload size={17} /> 一键准备当前所需模型</button>
+              <button type="button" className="primary-button" onClick={() => void prepareRequiredModels()} disabled={Boolean(preparingModel) || autoPreparingModels || !requiredModelCount}><CloudDownload size={17} /> 一键准备当前所需模型</button>
               {preparingModel && <button type="button" className="secondary-button" onClick={() => modelAbortRef.current?.abort()}>取消下载</button>}
             </div>
             <div className="drawer-note"><HardDrive size={15} /><span>缓存空间因浏览器而异；清理后不会影响已生成的 EPUB。</span></div>
           </aside>
+        </div>
+      )}
+
+      {verticalPrompt && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) cancelVerticalChoice(); }}>
+          <section className="choice-modal" role="dialog" aria-modal="true" aria-labelledby="vertical-title">
+            <span className="modal-icon"><BookOpenText size={26} /></span>
+            <span className="eyebrow">VERTICAL LAYOUT</span>
+            <h2 id="vertical-title">{verticalPrompt.source === "analysis" ? "检测到竖版书籍" : `第 ${verticalPrompt.page} 页检测到竖版文字`}</h2>
+            <p>这本书使用从右至左的竖排阅读顺序。请选择 EPUB 的处理方式，之后同方向页面将沿用此选择。</p>
+            <div className="choice-list">
+              <button type="button" onClick={() => chooseVerticalMode("preserve")}>
+                <span className="choice-icon"><BookOpen size={21} /></span>
+                <span><strong>保留竖版</strong><small>使用原版页面图像，保留书法、批注与复杂版式。</small></span>
+                <ArrowRight size={17} />
+              </button>
+              <button type="button" onClick={() => chooseVerticalMode("horizontal")}>
+                <span className="choice-icon"><ArrowRight size={21} /></span>
+                <span><strong>改为横版</strong><small>按栏序重组为横排文字；无法安全保留插图时回退原版。</small></span>
+                <ArrowRight size={17} />
+              </button>
+            </div>
+            <button type="button" className="secondary-button modal-done" onClick={cancelVerticalChoice}>{verticalPrompt.source === "analysis" ? "稍后选择" : "取消转换"}</button>
+          </section>
         </div>
       )}
 
@@ -851,8 +997,8 @@ export default function App() {
             <span className="eyebrow">QUICK GUIDE</span>
             <h2 id="help-title">三步，把 PDF 变成 EPUB</h2>
             <div className="guide-step"><span>1</span><div><h3>选择一本书</h3><p>拖入 PDF 或点击选择。页舟会检查页数、文字层和封面，全程在本地完成。</p></div></div>
-            <div className="guide-step"><span>2</span><div><h3>确认智能转换设置</h3><p><strong>智能</strong>会结合文字层、飞桨 OCR 和 PP-DocLayoutV3：纯文字页重排，安全插图页保留裁剪插图，表格、公式或复杂页面保留原版。</p></div></div>
-            <div className="guide-step"><span>3</span><div><h3>准备模型，完成后下载</h3><p>在<strong>模型与缓存</strong>中可提前下载、查看状态或清理模型。转换完成后，点击结果区的大按钮即可保存 EPUB。</p></div></div>
+            <div className="guide-step"><span>2</span><div><h3>确认智能转换设置</h3><p><strong>智能</strong>会结合文字层、飞桨 OCR 和 PP-DocLayoutV3：纯文字页重排，安全插图页保留裁剪插图，表格、公式或复杂页面保留原版。竖版与简繁体也可在转换前设置。</p></div></div>
+            <div className="guide-step"><span>3</span><div><h3>准备模型，完成后下载</h3><p>若所需模型尚未缓存，点击<strong>开始转换</strong>会自动打开“模型与缓存”，准备完成后继续转换。转换完成后，点击结果区的大按钮即可保存 EPUB。</p></div></div>
             <div className="guide-tip"><AlertTriangle size={17} /><p>大文件转换会占用较多内存，建议关闭其他标签页。扫描书建议从 120 DPI 开始，确认效果后再尝试更高清晰度。</p></div>
             <button type="button" className="primary-button modal-done" onClick={() => setHelpOpen(false)}>知道了 <ArrowRight size={16} /></button>
           </section>

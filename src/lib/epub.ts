@@ -13,14 +13,15 @@ import {
   createPdfTask,
   extractPageLines,
   extractTextPages,
+  horizontalizeVerticalPage,
   isChapterHeading,
   linesToParagraphs,
   meaningfulLength,
-  renderPdfPage,
+  pageHasVerticalText,
+  renderPdfPageCanvas,
   throwIfAborted,
   type PdfLine,
   type PdfTextPage,
-  type RenderedPage,
 } from "./pdf";
 import {
   createLayoutDetector,
@@ -34,6 +35,7 @@ import {
   type LayoutRegion,
 } from "./layout";
 import type { PageOcrEngine } from "./ocr";
+import { convertedLanguage, createScriptConverter, type ScriptConverter } from "./script";
 
 type OcrModule = typeof import("./ocr");
 
@@ -51,6 +53,7 @@ interface BookResult {
   warnings: string[];
   mode: "reflow" | "image" | "mixed";
   pageCount: number;
+  coverImage?: { file: string; blob: Blob } | null;
 }
 
 interface FigureAsset {
@@ -195,7 +198,7 @@ function reflowPageXhtml(
 </html>`;
 }
 
-function imagePageXhtml(title: string, pageNumber: number, width: number, height: number, lines: PdfLine[], language: string): string {
+function imagePageXhtml(title: string, pageNumber: number, width: number, height: number, lines: PdfLine[], language: string, vertical = false): string {
   const paragraphs = lines
     .map((line) => line.text.trim())
     .filter(Boolean)
@@ -212,7 +215,7 @@ function imagePageXhtml(title: string, pageNumber: number, width: number, height
 <body>
   <div class="page">
     <img src="../images/page-${String(pageNumber).padStart(4, "0")}.jpg" alt="第 ${pageNumber} 页" />
-    ${paragraphs ? `<div class="ocr-text">${paragraphs}</div>` : ""}
+    ${paragraphs ? `<div class="ocr-text${vertical ? " vertical-text" : ""}">${paragraphs}</div>` : ""}
   </div>
 </body>
 </html>`;
@@ -235,7 +238,8 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #fff;
 .cover { display: flex; align-items: center; justify-content: center; height: 100%; background: #f4f2e9; }
 .cover img { width: 100%; height: 100%; object-fit: contain; }
 .cover-title { position: absolute; left: 8%; right: 8%; bottom: 8%; text-align: center; font: 600 5vh Georgia, serif; color: #2f5d46; }
-.ocr-text { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: normal; border: 0; }`;
+.ocr-text { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: normal; border: 0; }
+.vertical-text { writing-mode: vertical-rl; text-orientation: upright; }`;
 
 const FIGURE_CSS = `figure { margin: 1.3em auto; text-align: center; break-inside: avoid; }
 figure img { display: block; max-width: 100%; max-height: 78vh; margin: 0 auto; }
@@ -270,15 +274,15 @@ function ncxDocument(identifier: string, title: string, entries: TocEntry[]): st
 </ncx>`;
 }
 
-function coverXhtml(title: string, author: string, hasImage: boolean, language: string): string {
-  const image = hasImage
-    ? '<img src="images/cover.jpg" alt="封面" />'
+function coverXhtml(title: string, author: string, imageFile: string | null, language: string): string {
+  const image = imageFile
+    ? `<img src="${escapeXml(imageFile)}" alt="封面" />`
     : "";
   const caption = author ? `${escapeXml(title)}<br />${escapeXml(author)}` : escapeXml(title);
   return `${XML_DECLARATION}
 <html xmlns="${XHTML_NS}" xmlns:epub="${EPUB_NS}" xml:lang="${escapeXml(language)}">
 <head><meta charset="utf-8" /><meta name="viewport" content="width=1200, height=1600, initial-scale=1" /><title>封面</title><link rel="stylesheet" type="text/css" href="styles/book.css" /></head>
-<body><section class="cover">${image}${hasImage ? "" : `<h1 class="cover-title">${caption}</h1>`}</section></body>
+<body><section class="cover">${image}${imageFile ? "" : `<h1 class="cover-title">${caption}</h1>`}</section></body>
 </html>`;
 }
 
@@ -292,13 +296,13 @@ function opfDocument(
   spine: string,
   imageMode: boolean,
   includeCover: boolean,
-  hasCoverImage: boolean,
+  coverHref: string | null,
   originalFilename: string,
 ): string {
-  const coverManifest = hasCoverImage ? '<item id="cover-image" href="images/cover.jpg" media-type="image/jpeg" properties="cover-image" />' : "";
+  const coverManifest = coverHref ? `<item id="cover-image" href="${escapeXml(coverHref)}" media-type="image/jpeg" properties="cover-image" />` : "";
   const coverSpine = includeCover ? '<itemref idref="cover" properties="rendition:layout-pre-paginated" />' : "";
   const fixedLayout = `<meta property="rendition:layout">${imageMode ? "pre-paginated" : "reflowable"}</meta>`;
-  const coverMeta = hasCoverImage ? '<meta name="cover" content="cover-image" />' : "";
+  const coverMeta = coverHref ? '<meta name="cover" content="cover-image" />' : "";
 
   return `${XML_DECLARATION}
 <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="book-id" xml:lang="${escapeXml(language)}" prefix="rendition: http://www.idpf.org/vocab/rendition/#">
@@ -335,6 +339,7 @@ async function addTextBook(
   analysis: PdfAnalysis,
   onProgress: (progress: ConversionProgress) => void,
   signal?: AbortSignal,
+  convertScript: ScriptConverter = (text) => text,
 ): Promise<BookResult> {
   const warnings: string[] = [];
   onProgress({
@@ -360,6 +365,13 @@ async function addTextBook(
     pages = await extractTextPages(doc, reportPage, signal);
   }
   if (settings.removeTrailingInfo && analysis.hasTrailingInfoPage) pages = pages.slice(0, -1);
+  pages = pages.map((page) => {
+    const normalized = settings.verticalMode === "horizontal" ? horizontalizeVerticalPage(page) : page;
+    return {
+      ...normalized,
+      lines: normalized.lines.map((line) => ({ ...line, text: convertScript(line.text) })),
+    };
+  });
   const bodySize = bodyFontSize(pages);
   const chapters = splitTextIntoChapters(pages);
   const entries = chapters.map((chapter) => ({ title: chapter.title, page: chapter.pageNumber, file: chapter.file }));
@@ -450,6 +462,8 @@ async function addHybridBook(
   analysis: PdfAnalysis,
   onProgress: (progress: ConversionProgress) => void,
   signal?: AbortSignal,
+  convertScript: ScriptConverter = (text) => text,
+  onVerticalDetected?: (pageNumber: number) => Promise<"preserve" | "horizontal">,
 ): Promise<BookResult> {
   const warnings: string[] = [];
   const totalPages = doc.numPages - (settings.removeTrailingInfo && analysis.hasTrailingInfoPage ? 1 : 0);
@@ -467,6 +481,7 @@ async function addHybridBook(
   let ocrWarningAdded = false;
   let hasReflow = false;
   let hasImage = false;
+  let coverImage: BookResult["coverImage"] = null;
 
   onProgress({ stage: "preparing", percent: 2, currentPage: 0, totalPages, message: "正在准备智能排版" });
 
@@ -558,7 +573,8 @@ async function addHybridBook(
     for (let pageNumber = 1; pageNumber <= totalPages; pageNumber += 1) {
       throwIfAborted(signal);
       const page = await doc.getPage(pageNumber);
-      let rendered: RenderedPage | null = null;
+      let rendered: Awaited<ReturnType<typeof renderPdfPageCanvas>> | null = null;
+      let textPage: PdfTextPage;
       try {
         onProgress({
           stage: "processing",
@@ -567,8 +583,10 @@ async function addHybridBook(
           totalPages,
           message: `正在分析版面 · 第 ${pageNumber} / ${totalPages} 页`,
         });
-        rendered = await renderPdfPage(page, { dpi: settings.dpi, quality: settings.quality });
-        let textPage = await extractPageLines(page, pageNumber);
+        [rendered, textPage] = await Promise.all([
+          renderPdfPageCanvas(page, { dpi: settings.dpi }),
+          extractPageLines(page, pageNumber),
+        ]);
         let regions: LayoutRegion[] = [];
         let pageLayoutFailed = false;
         const layoutDetector = await ensureLayout();
@@ -576,7 +594,7 @@ async function addHybridBook(
           try {
             let layoutPage: Awaited<ReturnType<typeof detectLayoutPage>>;
             try {
-              layoutPage = await detectLayoutPage(layoutDetector, page, pageNumber, rendered.canvas, signal);
+              layoutPage = await detectLayoutPage(layoutDetector, page, pageNumber, rendered.canvas, signal, textPage);
             } catch (error) {
               throwIfAborted(signal);
               if (isAbortError(error)) throw error;
@@ -592,7 +610,7 @@ async function addHybridBook(
               await disposeLayoutDetector(layoutDetector);
               detector = null;
               detector = await createLayoutDetector(onProgress, totalPages, signal, "wasm");
-              layoutPage = await detectLayoutPage(detector, page, pageNumber, rendered.canvas, signal);
+              layoutPage = await detectLayoutPage(detector, page, pageNumber, rendered.canvas, signal, textPage);
             }
             textPage = layoutPage.textPage;
             regions = layoutPage.regions;
@@ -649,22 +667,41 @@ async function addHybridBook(
           }
         }
 
-        const orderedPage: PdfTextPage = { ...textPage, lines };
+        let normalizedPage: PdfTextPage = { ...textPage, lines };
+        const verticalDetected = pageHasVerticalText(normalizedPage);
+        if (verticalDetected && settings.verticalMode === "ask") {
+          if (!onVerticalDetected) {
+            settings = { ...settings, verticalMode: "preserve" };
+          } else {
+            const choice = await abortable(onVerticalDetected(pageNumber), signal);
+            settings = { ...settings, verticalMode: choice };
+          }
+        }
+        const preserveVertical = verticalDetected && settings.verticalMode === "preserve";
+        if (verticalDetected && settings.verticalMode === "horizontal") normalizedPage = horizontalizeVerticalPage(normalizedPage);
+        lines = normalizedPage.lines.map((line) => ({ ...line, text: convertScript(line.text) }));
+        normalizedPage = { ...normalizedPage, lines };
+        const orderedPage: PdfTextPage = normalizedPage;
         if (regions.length) lines = orderLinesByLayout(orderedPage, regions);
         const hasText = meaningfulLength(lines.map((line) => line.text).join("\n")) > 0;
         let mode: "reflow" | "image" = "image";
         let plan: LayoutPlan | null = null;
-        if (settings.mode !== "image" && hasText) {
+        const allowVerticalReflow = verticalDetected && settings.verticalMode === "horizontal";
+        if (!preserveVertical && hasText && (settings.mode !== "image" || allowVerticalReflow)) {
           if (settings.layoutAnalysis && !layoutFailed) {
             if ((pageLayoutFailed || !regions.length) && analysis.kind !== "text" && settings.mode !== "reflow") {
               mode = "image";
             } else {
-              plan = planPageLayout({ ...textPage, lines }, regions);
+              plan = planPageLayout({ ...normalizedPage, lines }, regions);
               mode = plan.safeToReflow ? "reflow" : "image";
             }
           } else if (settings.mode === "reflow" || analysis.kind === "text") {
             mode = "reflow";
           }
+        }
+        if (allowVerticalReflow && mode === "image" && !layoutWarningAdded) {
+          warnings.push("部分竖版页无法安全重排并保留插图，已保留原版页面与横排文字层。");
+          layoutWarningAdded = true;
         }
 
         let figures: FigureAsset[] = [];
@@ -673,7 +710,7 @@ async function addHybridBook(
             let figureIndex = 0;
             for (const block of plan.blocks) {
               if (block.kind !== "figure") continue;
-              figures.push(await cropFigure(rendered.canvas, block.region, pageNumber, figureIndex, block.caption));
+              figures.push(await cropFigure(rendered.canvas, block.region, pageNumber, figureIndex, convertScript(block.caption)));
               figureIndex += 1;
             }
           } catch {
@@ -690,17 +727,24 @@ async function addHybridBook(
         if (mode === "image") {
           hasImage = true;
           const imageName = `page-${String(pageNumber).padStart(4, "0")}.jpg`;
-          zip.file(`OEBPS/images/${imageName}`, new Uint8Array(await rendered.blob.arrayBuffer()), { compression: "STORE" });
-          zip.file(`OEBPS/${pageFile}`, imagePageXhtml(settings.title, pageNumber, rendered.width, rendered.height, lines, settings.language), { compression: "DEFLATE" });
+          const imageHref = `images/${imageName}`;
+          const imageBlob = await canvasToBlob(rendered.canvas, "image/jpeg", settings.quality);
+          zip.file(`OEBPS/${imageHref}`, imageBlob, { compression: "STORE" });
+          zip.file(`OEBPS/${pageFile}`, imagePageXhtml(settings.title, pageNumber, rendered.width, rendered.height, lines, settings.language, preserveVertical), { compression: "DEFLATE" });
+          if (pageNumber === 1 && settings.includeCover) coverImage = { file: imageHref, blob: imageBlob };
+          if (!coverImage || coverImage.file !== imageHref) {
+            manifest.push(`<item id="page-image-${pageNumber}" href="${imageHref}" media-type="image/jpeg" />`);
+          }
           manifest.push(`<item id="page-${pageNumber}" href="${pageFile}" media-type="application/xhtml+xml" />`);
           spine.push(`<itemref idref="page-${pageNumber}" properties="rendition:layout-pre-paginated" />`);
         } else {
           hasReflow = true;
-          for (const figure of figures) {
-            zip.file(`OEBPS/${figure.file}`, new Uint8Array(await figure.blob.arrayBuffer()), { compression: "STORE" });
+          for (const [index, figure] of figures.entries()) {
+            zip.file(`OEBPS/${figure.file}`, figure.blob, { compression: "STORE" });
+            manifest.push(`<item id="figure-${pageNumber}-${index + 1}" href="${figure.file}" media-type="image/png" />`);
           }
           const blocks = plan?.blocks ?? [{ kind: "text" as const, readingOrder: 1, lines, title: false }];
-          const bodySize = bodyFontSize([{ ...textPage, lines }]);
+          const bodySize = bodyFontSize([normalizedPage]);
           zip.file(`OEBPS/${pageFile}`, reflowPageXhtml(settings.title, pageNumber, blocks, figures, bodySize, settings.language), { compression: "DEFLATE" });
           manifest.push(`<item id="page-${pageNumber}" href="${pageFile}" media-type="application/xhtml+xml" />`);
           spine.push(`<itemref idref="page-${pageNumber}" />`);
@@ -729,7 +773,7 @@ async function addHybridBook(
     });
   }
   const mode = hasReflow && hasImage ? "mixed" : hasImage ? "image" : "reflow";
-  return { entries: sections, manifest: manifest.join("\n"), spine: spine.join("\n"), warnings, mode, pageCount: totalPages };
+  return { entries: sections, manifest: manifest.join("\n"), spine: spine.join("\n"), warnings, mode, pageCount: totalPages, coverImage };
 }
 
 export async function convertPdfToEpub(
@@ -738,9 +782,17 @@ export async function convertPdfToEpub(
   analysis: PdfAnalysis,
   onProgress: (progress: ConversionProgress) => void,
   signal?: AbortSignal,
+  onVerticalDetected?: (pageNumber: number) => Promise<"preserve" | "horizontal">,
 ): Promise<ConversionResult> {
   throwIfAborted(signal);
   onProgress({ stage: "preparing", percent: 1, currentPage: 0, totalPages: analysis.pageCount, message: "正在打开 PDF" });
+  const convertScript = await createScriptConverter(settings.scriptMode);
+  settings = {
+    ...settings,
+    title: convertScript(settings.title),
+    author: convertScript(settings.author),
+    language: convertedLanguage(settings.language, settings.scriptMode),
+  };
   const task = await createPdfTask(file);
   const zip = new JSZip();
   const identifier = `urn:uuid:${crypto.randomUUID()}`;
@@ -749,7 +801,8 @@ export async function convertPdfToEpub(
   const useHybrid = settings.mode === "image"
     || analysis.kind !== "text"
     || settings.layoutAnalysis
-    || settings.ocr;
+    || settings.ocr
+    || (analysis.hasVerticalText && settings.verticalMode !== "horizontal");
 
   zip.file("mimetype", "application/epub+zip", { compression: "STORE" });
   zip.file("META-INF/container.xml", `${XML_DECLARATION}
@@ -759,26 +812,29 @@ export async function convertPdfToEpub(
   try {
     const doc = await abortable(task.promise, signal);
     const result = useHybrid
-      ? await addHybridBook(zip, doc, settings, analysis, onProgress, signal)
-      : await addTextBook(zip, doc, settings, analysis, onProgress, signal);
+      ? await addHybridBook(zip, doc, settings, analysis, onProgress, signal, convertScript, onVerticalDetected)
+      : await addTextBook(zip, doc, settings, analysis, onProgress, signal, convertScript);
     warnings.push(...result.warnings);
     const entries = result.entries;
     if (!entries.length) throw new Error("PDF 中没有可转换的内容");
 
     if (settings.includeCover) {
-      if (analysis.coverBlob) zip.file("OEBPS/images/cover.jpg", new Uint8Array(await analysis.coverBlob.arrayBuffer()), { compression: "STORE" });
-      zip.file("OEBPS/cover.xhtml", coverXhtml(settings.title, settings.author, Boolean(analysis.coverBlob), settings.language), { compression: "DEFLATE" });
+      const coverImage = result.coverImage ?? (analysis.coverBlob ? { file: "images/cover.jpg", blob: analysis.coverBlob } : null);
+      if (coverImage) zip.file(`OEBPS/${coverImage.file}`, coverImage.blob, { compression: "STORE" });
+      zip.file("OEBPS/cover.xhtml", coverXhtml(settings.title, settings.author, coverImage?.file ?? null, settings.language), { compression: "DEFLATE" });
     }
     zip.file("OEBPS/nav.xhtml", navigationXhtml(entries, settings.includeCover, settings.language), { compression: "DEFLATE" });
     zip.file("OEBPS/toc.ncx", ncxDocument(identifier, settings.title, entries), { compression: "DEFLATE" });
-    zip.file("OEBPS/content.opf", opfDocument(identifier, settings.title, settings.author, settings.language, modified, result.manifest, result.spine, result.mode === "image", settings.includeCover, settings.includeCover && Boolean(analysis.coverBlob), file.name), { compression: "DEFLATE" });
+    const coverHref = settings.includeCover
+      ? result.coverImage?.file ?? (analysis.coverBlob ? "images/cover.jpg" : null)
+      : null;
+    zip.file("OEBPS/content.opf", opfDocument(identifier, settings.title, settings.author, settings.language, modified, result.manifest, result.spine, result.mode === "image", settings.includeCover, coverHref, file.name), { compression: "DEFLATE" });
 
     onProgress({ stage: "packaging", percent: 86, currentPage: entries.length, totalPages: entries.length, message: "正在打包 EPUB" });
-    const archive = await zip.generateAsync(
-      { type: "blob", compression: "DEFLATE", compressionOptions: { level: 3 }, streamFiles: false },
+    const blob = await zip.generateAsync(
+      { type: "blob", mimeType: "application/epub+zip", compression: "DEFLATE", compressionOptions: { level: 3 }, streamFiles: false },
       (metadata) => onProgress({ stage: "packaging", percent: 86 + metadata.percent * 0.14, currentPage: entries.length, totalPages: entries.length, message: `正在压缩 EPUB · ${Math.round(metadata.percent)}%` }),
     );
-    const blob = new Blob([archive], { type: "application/epub+zip" });
     onProgress({ stage: "done", percent: 100, currentPage: result.pageCount, totalPages: result.pageCount, message: "转换完成" });
     return { blob, filename: safeFilename(settings.title), size: blob.size, pageCount: result.pageCount, mode: result.mode, chapters: entries, warnings };
   } finally {

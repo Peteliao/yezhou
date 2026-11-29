@@ -1,5 +1,7 @@
 export type PdfKind = "text" | "scanned" | "mixed";
 export type ConversionMode = "auto" | "reflow" | "image";
+export type VerticalMode = "ask" | "preserve" | "horizontal";
+export type ScriptMode = "keep" | "simplified" | "traditional";
 export type ConversionStage = "idle" | "preparing" | "processing" | "packaging" | "done";
 
 export interface PdfAnalysis {
@@ -11,6 +13,7 @@ export interface PdfAnalysis {
   textCoverage: number;
   imageCoverage: number;
   detectedLanguage: string | null;
+  hasVerticalText: boolean;
   hasTrailingInfoPage: boolean;
   coverBlob: Blob | null;
 }
@@ -29,6 +32,8 @@ export interface ConversionSettings {
   pagesPerSection: number;
   includeCover: boolean;
   removeTrailingInfo: boolean;
+  verticalMode: VerticalMode;
+  scriptMode: ScriptMode;
 }
 
 export interface ConversionProgress {

@@ -165,14 +165,33 @@ function regionCenterDistance(first: LayoutRegion, second: LayoutRegion): number
   );
 }
 
+function sortLinesForReading(lines: PdfLine[]): PdfLine[] {
+  const verticalLines = lines.filter((line) => line.verticalColumn !== undefined);
+  if (!verticalLines.length) return lines.sort((a, b) => b.y - a.y || a.x - b.x);
+
+  const verticalTop = Math.max(...verticalLines.map((line) => line.y));
+  const zone = (line: PdfLine) => line.verticalColumn !== undefined
+    ? 1
+    : line.y >= verticalTop - line.fontSize ? 0 : 2;
+  return lines.sort((a, b) => {
+    const zoneDifference = zone(a) - zone(b);
+    if (zoneDifference) return zoneDifference;
+    if (a.verticalColumn !== undefined && b.verticalColumn !== undefined) {
+      return a.verticalColumn - b.verticalColumn || b.y - a.y || a.x - b.x;
+    }
+    return b.y - a.y || a.x - b.x;
+  });
+}
+
 export function orderLinesByLayout(page: PdfTextPage, regions: LayoutRegion[]): PdfLine[] {
   if (!page.lines.length || !regions.length || page.lines.some((line) => line.source === "fallback")) return page.lines;
   const contentRegions = regions.filter((region) => !IGNORED_LABELS.has(region.label));
   if (!contentRegions.length) return page.lines;
+  const ignoredRegions = regions.filter((region) => IGNORED_LABELS.has(region.label));
 
   const ignoredLines = new Set<PdfLine>();
   for (const line of page.lines) {
-    const ignored = findRegion(line, regions.filter((region) => IGNORED_LABELS.has(region.label)), page);
+    const ignored = findRegion(line, ignoredRegions, page);
     if (ignored && ignored.overlap >= 0.2) ignoredLines.add(line);
   }
 
@@ -208,9 +227,7 @@ export function orderLinesByLayout(page: PdfTextPage, regions: LayoutRegion[]): 
     || (b.y + b.height) - (a.y + a.height)
     || a.x - b.x,
   );
-  const ordered = orderedRegions.flatMap((region) =>
-    (groups.get(region) ?? []).sort((a, b) => b.y - a.y || a.x - b.x),
-  );
+  const ordered = orderedRegions.flatMap((region) => sortLinesForReading(groups.get(region) ?? []));
 
   return ordered.map((line, index) => {
     const next = ordered[index + 1];
@@ -289,7 +306,7 @@ export function planPageLayout(page: PdfTextPage, regions: LayoutRegion[]): Layo
   const blocks: LayoutBlock[] = [...textGroups.entries()].map(([region, lines]) => ({
     kind: "text",
     readingOrder: region.readingOrder,
-    lines: lines.sort((a, b) => b.y - a.y || a.x - b.x),
+    lines: sortLinesForReading(lines),
     title: TITLE_LABELS.has(region.label),
   }));
   const figureBlocks: LayoutBlock[] = figureRegions.map((region) => {
@@ -382,8 +399,9 @@ export async function detectLayoutPage(
   pageNumber: number,
   canvas?: HTMLCanvasElement,
   signal?: AbortSignal,
+  textPage?: PdfTextPage,
 ): Promise<LayoutPageResult> {
-  const textPage = await extractPageLines(page, pageNumber);
+  const extractedTextPage = textPage ?? await extractPageLines(page, pageNumber);
   const rendered = canvas
     ? { canvas, width: canvas.width, height: canvas.height }
     : await renderPdfPageCanvas(page, { targetWidth: 1000 });
@@ -396,7 +414,7 @@ export async function detectLayoutPage(
           timeout = setTimeout(() => reject(new Error("版面分析超时")), LAYOUT_INFERENCE_TIMEOUT_MS);
         }),
       ]), signal);
-      return { textPage, regions: normalizeRegions(result.detections, rendered.width, rendered.height) };
+      return { textPage: extractedTextPage, regions: normalizeRegions(result.detections, rendered.width, rendered.height) };
     } finally {
       if (timeout) clearTimeout(timeout);
     }

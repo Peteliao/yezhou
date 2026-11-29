@@ -177,7 +177,7 @@ export async function createPaddleOcr(
 function ocrResultToLines(result: OcrResult, pageWidth: number, pageHeight: number): PdfLine[] {
   const scaleX = pageWidth / Math.max(1, result.image.width);
   const scaleY = pageHeight / Math.max(1, result.image.height);
-  return result.items.flatMap((item) => {
+  const lines: PdfLine[] = result.items.flatMap((item) => {
     const text = item.text.trim();
     if (!text || meaningfulLength(text) === 0 || item.poly.length < 4) return [];
     const xs = item.poly.map((point) => point[0]);
@@ -187,7 +187,9 @@ function ocrResultToLines(result: OcrResult, pageWidth: number, pageHeight: numb
     const width = (Math.max(...xs) - Math.min(...xs)) * scaleX;
     const height = (Math.max(...ys) - Math.min(...ys)) * scaleY;
     if (width <= 0 || height <= 0) return [];
-    const fontSize = Math.max(6, height * 0.82);
+    const vertical = height > width * 1.2
+      && /[\u3400-\u9fff\u3040-\u30ff]/.test(text);
+    const fontSize = Math.max(6, (vertical ? width : height) * 0.82);
     return [{
       text,
       x: left,
@@ -198,6 +200,7 @@ function ocrResultToLines(result: OcrResult, pageWidth: number, pageHeight: numb
       bold: false,
       gapAfter: 0,
       source: "ocr" as const,
+      writingMode: vertical ? "vertical" as const : "horizontal" as const,
       box: {
         x: Math.min(1, Math.max(0, left / pageWidth)),
         y: Math.min(1, Math.max(0, top / pageHeight)),
@@ -205,7 +208,31 @@ function ocrResultToLines(result: OcrResult, pageWidth: number, pageHeight: numb
         height: Math.min(1, height / pageHeight),
       },
     }];
-  }).sort((a, b) => (a.box?.y ?? 0) - (b.box?.y ?? 0) || a.x - b.x);
+  });
+  const columns: PdfLine[][] = [];
+  const columnByLine = new Map<PdfLine, number>();
+  for (const line of lines.filter((entry) => entry.writingMode === "vertical").sort((a, b) => b.x - a.x || b.y - a.y)) {
+    let columnIndex = columns.findIndex((entries) =>
+      Math.abs(entries[0].x - line.x) <= Math.max(2, line.fontSize * 0.6),
+    );
+    if (columnIndex < 0) {
+      columnIndex = columns.length;
+      columns.push([]);
+    }
+    columns[columnIndex].push(line);
+    columnByLine.set(line, columnIndex);
+  }
+  return lines
+    .map((line) => {
+      const verticalColumn = columnByLine.get(line);
+      return verticalColumn === undefined ? line : { ...line, verticalColumn };
+    })
+    .sort((a, b) => {
+      if (a.verticalColumn !== undefined && b.verticalColumn !== undefined) {
+        return a.verticalColumn - b.verticalColumn || b.y - a.y || a.x - b.x;
+      }
+      return (a.box?.y ?? 0) - (b.box?.y ?? 0) || a.x - b.x;
+    });
 }
 
 export async function createPaddleOcrEngine(

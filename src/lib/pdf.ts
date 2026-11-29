@@ -25,6 +25,8 @@ export interface PdfLine {
   gapAfter: number;
   layoutTitle?: boolean;
   source?: "native" | "ocr" | "fallback";
+  writingMode?: "horizontal" | "vertical";
+  verticalColumn?: number;
   box?: { x: number; y: number; width: number; height: number };
 }
 
@@ -33,6 +35,7 @@ export interface PdfTextPage {
   width: number;
   height: number;
   lines: PdfLine[];
+  hasVerticalText?: boolean;
 }
 
 export interface RenderedPage {
@@ -92,6 +95,11 @@ function titleFromFilename(filename: string): string {
     .trim();
   const metadataStart = stem.search(/[（(]/);
   return (metadataStart >= 0 ? stem.slice(0, metadataStart) : stem).trim() || "未命名书籍";
+}
+
+function isVerticalTextItem(item: { dir: string; transform: number[] }): boolean {
+  const [a, b, c, d] = item.transform;
+  return item.dir === "ttb" || (Math.abs(b) > Math.abs(a) && Math.abs(c) > Math.abs(d) && b < 0);
 }
 
 function detectLanguage(text: string, declared: string | null): string | null {
@@ -169,6 +177,8 @@ export async function analyzePdf(
     let textPages = 0;
     let imagePages = 0;
     let combinedText = "";
+    let verticalTextLength = 0;
+    let sampledTextLength = 0;
     let declaredLanguage: string | null = null;
     let metadataTitle = "";
     let metadataAuthor = "";
@@ -187,11 +197,16 @@ export async function analyzePdf(
       const page = await doc.getPage(pageNumber);
       try {
         const content = await page.getTextContent();
-        const text = content.items
-          .filter((item): item is Extract<TextContent["items"][number], { str: string }> => "str" in item)
-          .map((item) => item.str)
-          .join("\n");
+        const textItems = content.items.filter(
+          (item): item is Extract<TextContent["items"][number], { str: string }> => "str" in item,
+        );
+        const text = textItems.map((item) => item.str).join("\n");
         const textLength = meaningfulLength(text);
+        sampledTextLength += textLength;
+        verticalTextLength += textItems.reduce(
+          (total, item) => total + (isVerticalTextItem(item) ? meaningfulLength(item.str) : 0),
+          0,
+        );
         let hasImage = false;
         try {
           const operators = await page.getOperatorList();
@@ -259,6 +274,7 @@ export async function analyzePdf(
       detectedLanguage: kind === "scanned" && /[\u3400-\u9fff]/.test(file.name)
         ? "zh-CN"
         : detectLanguage(combinedText || file.name, declaredLanguage),
+      hasVerticalText: sampledTextLength >= 24 && verticalTextLength / sampledTextLength >= 0.35,
       hasTrailingInfoPage,
       coverBlob,
     };
@@ -275,43 +291,85 @@ function appendText(previous: string, next: string): string {
   return previous + next;
 }
 
+type RawPdfLine = Omit<PdfLine, "gapAfter"> & { hasEOL: boolean; rawHeight: number };
+
 export async function extractPageLines(page: PDFPageProxy, pageNumber: number): Promise<PdfTextPage> {
   const content = await page.getTextContent();
   const viewport = page.getViewport({ scale: 1 });
-  const rawLines: Array<Omit<PdfLine, "gapAfter"> & { hasEOL: boolean }> = [];
-  let current: (typeof rawLines)[number] | null = null;
+  const rawLines: RawPdfLine[] = [];
+  const verticalItems: RawPdfLine[] = [];
+  let current: RawPdfLine | null = null;
 
   for (const item of content.items) {
     if (!("str" in item)) continue;
     const text = item.str.replace(/[\u0000]/g, "").trimEnd();
     if (!text.trim()) continue;
 
-    const fontSize = Math.max(1, Math.hypot(item.transform[2] ?? 0, item.transform[3] ?? 0));
+    const vertical = isVerticalTextItem(item);
+    const fontSize = Math.max(1, vertical ? item.height : Math.hypot(item.transform[2] ?? 0, item.transform[3] ?? 0));
     const x = item.transform[4] ?? 0;
     const y = item.transform[5] ?? 0;
     const fontFamily = content.styles[item.fontName]?.fontFamily ?? item.fontName;
     const bold = /bold|black|heavy|semibold/i.test(fontFamily);
+    if (vertical) {
+      verticalItems.push({
+        text: text.trimStart(), x, y, width: Math.max(item.width, fontSize), fontSize, fontFamily, bold,
+        hasEOL: item.hasEOL, rawHeight: item.dir === "ttb" ? Math.max(item.height, fontSize) : Math.max(item.width, fontSize), source: "native", writingMode: "vertical",
+      });
+      current = null;
+      continue;
+    }
+
     const sameLine =
       current &&
-      item.dir !== "ttb" &&
+      current.writingMode !== "vertical" &&
       !current.hasEOL &&
       Math.abs(current.y - y) < Math.max(1.5, fontSize * 0.45);
 
     if (sameLine && current) {
       current.text = appendText(current.text, text.trimStart());
       current.width += item.width;
+      current.rawHeight = Math.max(current.rawHeight, item.height);
       current.fontSize = Math.max(current.fontSize, fontSize);
       current.bold ||= bold;
     } else {
-      current = { text: text.trimStart(), x, y, width: item.width, fontSize, fontFamily, bold, hasEOL: item.hasEOL };
+      current = {
+        text: text.trimStart(), x, y, width: item.width, fontSize, fontFamily, bold,
+        hasEOL: item.hasEOL, rawHeight: Math.max(item.height, fontSize), source: "native", writingMode: "horizontal",
+      };
       rawLines.push(current);
     }
   }
 
+  const columns: RawPdfLine[][] = [];
+  for (const item of verticalItems.sort((a, b) => b.x - a.x || b.y - a.y)) {
+    const column = columns.find((entries) => Math.abs(entries[0].x - item.x) <= Math.max(2, item.fontSize * 0.6));
+    if (column) column.push(item);
+    else columns.push([item]);
+  }
+  for (const [columnIndex, column] of columns.entries()) {
+    column.sort((a, b) => b.y - a.y || a.x - b.x);
+    const fontSize = Math.max(...column.map((line) => line.fontSize));
+    rawLines.push({
+      text: column.map((line) => line.text).join(""),
+      x: column.reduce((sum, line) => sum + line.x, 0) / column.length,
+      y: Math.max(...column.map((line) => line.y)),
+      width: fontSize,
+      fontSize,
+      fontFamily: column[0].fontFamily,
+      bold: column.some((line) => line.bold),
+      hasEOL: true,
+      rawHeight: Math.max(...column.map((line) => line.y + line.rawHeight)) - Math.min(...column.map((line) => line.y)),
+      source: "native",
+      writingMode: "vertical",
+      verticalColumn: columnIndex,
+    });
+  }
+
   const lines = rawLines.map((line, index): PdfLine => {
     const next = rawLines[index + 1];
-    const lineWidth = Math.max(line.width, line.fontSize * 0.5);
-    const boxHeight = line.fontSize * 1.1;
+    const lineWidth = line.writingMode === "vertical" ? line.fontSize : Math.max(line.width, line.fontSize * 0.5);
+    const boxHeight = line.rawHeight || line.fontSize * 1.1;
     return {
       text: line.text,
       x: line.x,
@@ -321,17 +379,71 @@ export async function extractPageLines(page: PDFPageProxy, pageNumber: number): 
       fontFamily: line.fontFamily,
       bold: line.bold,
       gapAfter: next ? Math.max(0, line.y - next.y - line.fontSize) : 0,
-      source: "native",
+      source: line.source,
+      writingMode: line.writingMode,
+      verticalColumn: line.verticalColumn,
       box: {
         x: Math.min(1, Math.max(0, line.x / viewport.width)),
-        y: Math.min(1, Math.max(0, 1 - (line.y + line.fontSize * 0.85) / viewport.height)),
+        y: line.writingMode === "vertical"
+          ? Math.min(1, Math.max(0, 1 - line.y / viewport.height))
+          : Math.min(1, Math.max(0, 1 - (line.y + boxHeight) / viewport.height)),
         width: Math.min(1, lineWidth / viewport.width),
         height: Math.min(1, boxHeight / viewport.height),
       },
     };
   });
 
-  return { pageNumber, width: viewport.width, height: viewport.height, lines };
+  const verticalLength = lines
+    .filter((line) => line.writingMode === "vertical")
+    .reduce((total, line) => total + meaningfulLength(line.text), 0);
+  const totalLength = lines.reduce((total, line) => total + meaningfulLength(line.text), 0);
+  const hasVerticalText = columns.length > 0 && verticalLength >= Math.max(4, totalLength * 0.5);
+  if (hasVerticalText) {
+    const verticalTop = Math.max(...lines.filter((line) => line.writingMode === "vertical").map((line) => line.y), 0);
+    const horizontal = lines.filter((line) => line.writingMode !== "vertical");
+    const leading = horizontal.filter((line) => line.y >= verticalTop - line.fontSize).sort((a, b) => b.y - a.y);
+    const trailing = horizontal.filter((line) => line.y < verticalTop - line.fontSize).sort((a, b) => b.y - a.y);
+    lines.splice(0, lines.length, ...leading, ...lines.filter((line) => line.writingMode === "vertical"), ...trailing);
+  }
+  return {
+    pageNumber,
+    width: viewport.width,
+    height: viewport.height,
+    lines,
+    hasVerticalText,
+  };
+}
+
+export function pageHasVerticalText(page: PdfTextPage): boolean {
+  if (page.hasVerticalText) return true;
+  const vertical = page.lines.filter((line) => line.writingMode === "vertical");
+  const verticalLength = vertical.reduce((total, line) => total + meaningfulLength(line.text), 0);
+  const totalLength = page.lines.reduce((total, line) => total + meaningfulLength(line.text), 0);
+  return verticalLength >= 4 && verticalLength >= totalLength * 0.45;
+}
+
+export function horizontalizeVerticalPage(page: PdfTextPage): PdfTextPage {
+  if (!pageHasVerticalText(page)) return page;
+  const horizontal = page.lines.filter((line) => line.writingMode !== "vertical");
+  const columns: PdfLine[][] = [];
+  for (const line of page.lines.filter((entry) => entry.writingMode === "vertical").sort((a, b) => b.x - a.x || b.y - a.y)) {
+    const column = columns.find((entries) => Math.abs(entries[0].x - line.x) <= Math.max(2, line.fontSize * 0.6));
+    if (column) column.push(line);
+    else columns.push([line]);
+  }
+  const verticalLines = columns.flatMap((column, columnIndex) => {
+    column.sort((a, b) => b.y - a.y || a.x - b.x);
+    return column.map((line, index) => ({
+      ...line,
+      writingMode: "horizontal" as const,
+      verticalColumn: columnIndex,
+      gapAfter: index === column.length - 1 ? Math.max(line.fontSize, page.height * 0.012) : 0,
+    }));
+  });
+  const verticalTop = Math.max(...page.lines.filter((line) => line.writingMode === "vertical").map((line) => line.y), 0);
+  const leadingHorizontal = horizontal.filter((line) => line.y >= verticalTop - line.fontSize).sort((a, b) => b.y - a.y);
+  const trailingHorizontal = horizontal.filter((line) => line.y < verticalTop - line.fontSize).sort((a, b) => b.y - a.y);
+  return { ...page, lines: [...leadingHorizontal, ...verticalLines, ...trailingHorizontal], hasVerticalText: true };
 }
 
 export async function extractTextPages(
