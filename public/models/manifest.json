@@ -1,0 +1,125 @@
+{
+  "schemaVersion": 1,
+  "ocr": {
+    "tiny": {
+      "label": "PP-OCRv6 tiny",
+      "det": {
+        "file": "ocr/PP-OCRv6_tiny_det.tar",
+        "bytes": 1792000,
+        "sha256": "ff6ab415b0a6e0c488550f2fb5d5046f1719848df220b2dc21b56402a65bc05d",
+        "source": "https://paddle-model-ecology.bj.bcebos.com/paddlex/official_inference_model/paddle3.0.0/PP-OCRv6_tiny_det_onnx_infer.tar",
+        "license": "Apache-2.0"
+      },
+      "rec": {
+        "file": "ocr/PP-OCRv6_tiny_rec.tar",
+        "bytes": 4526080,
+        "sha256": "1e13b22717b1edd89d4cde4fda272b6c17d5b505c97c2baea99da1a3a2d54b29",
+        "source": "https://paddle-model-ecology.bj.bcebos.com/paddlex/official_inference_model/paddle3.0.0/PP-OCRv6_tiny_rec_onnx_infer.tar",
+        "license": "Apache-2.0"
+      }
+    },
+    "mobile": {
+      "label": "PP-OCRv5 mobile",
+      "det": {
+        "file": "ocr/PP-OCRv5_mobile_det.tar",
+        "bytes": 4843520,
+        "sha256": "781056046c9ed77a15c94681605db6a0f62317c2e9cce6931c71da2478d4bc30",
+        "source": "https://paddle-model-ecology.bj.bcebos.com/paddlex/official_inference_model/paddle3.0.0/PP-OCRv5_mobile_det_onnx_infer.tar",
+        "license": "Apache-2.0"
+      },
+      "rec": {
+        "file": "ocr/PP-OCRv5_mobile_rec.tar",
+        "bytes": 16701440,
+        "sha256": "f7e792bc836f36e7ef895ad47c426d75b0b75b1650caa6d63fe9418441ffba8c",
+        "source": "https://paddle-model-ecology.bj.bcebos.com/paddlex/official_inference_model/paddle3.0.0/PP-OCRv5_mobile_rec_onnx_infer.tar",
+        "license": "Apache-2.0"
+      }
+    }
+  },
+  "layout": {
+    "fp16": {
+      "label": "PP-DocLayoutV3 FP16",
+      "sdkManifest": "layout/fp16/sdk-manifest.json",
+      "bytes": 74279796,
+      "sha256": "463ba56faa555baf84271b4002b33b0c5fcc50776fe4f39344235eccb72073f2",
+      "chunks": [
+        {
+          "file": "layout/fp16/model-fp16.part01.bin",
+          "bytes": 40000000,
+          "sha256": "504b184064899f345861ee4001b2fa4b6cd8cf2ebbe0a36be7ed842dc64a941c"
+        },
+        {
+          "file": "layout/fp16/model-fp16.part02.bin",
+          "bytes": 34279796,
+          "sha256": "25275b01f2507d58c858572d41d4e63ae67c482c43e59f1101ce2141164921dc"
+        }
+      ],
+      "source": {
+        "files": {
+          "config.json": "4aeed1ded82e4d18a3801a2f771ff31648ba302d1e736cafb065d666b1d3d131",
+          "inference.yml": "aa6afd4938b83e97a14a9d7da39deecfc16ad0f8be103316fa578cc3b2a89f09",
+          "model.safetensors": "5ea422c6cc5fe759a47e1357c35639b58173508e025a3131cbe4b6ac59e2b85e",
+          "preprocessor_config.json": "3b9074dd30b642c406309e21f030b496a948a6baedb02dfb72d6d1b4ef03c47b"
+        },
+        "license": "Apache-2.0",
+        "name": "PaddlePaddle/PP-DocLayoutV3_safetensors",
+        "url": "https://huggingface.co/PaddlePaddle/PP-DocLayoutV3_safetensors"
+      }
+    }
+  },
+  "tesseract": {
+    "worker": {
+      "file": "tesseract/worker.min.js",
+      "bytes": 111307,
+      "sha256": "576b7df7e3393e137e51849357c9adb53fe7ac1bb69bfa06cf3d61520f182c6d",
+      "source": "https://github.com/naptha/tesseract.js",
+      "license": "Apache-2.0"
+    },
+    "core": [
+      {
+        "file": "tesseract/core/tesseract-core-lstm.wasm.js",
+        "bytes": 3896484,
+        "sha256": "eef5f8b2f8e20e150680b20adaec4a60babafee3adbe8a94583c81fee46e8680",
+        "source": "https://github.com/naptha/tesseract.js",
+        "license": "Apache-2.0"
+      },
+      {
+        "file": "tesseract/core/tesseract-core-simd-lstm.wasm.js",
+        "bytes": 3899472,
+        "sha256": "c58b46a4c796c0b8afccf77591d5b875b6896b45d402bbce8caa6f5362447b38",
+        "source": "https://github.com/naptha/tesseract.js",
+        "license": "Apache-2.0"
+      },
+      {
+        "file": "tesseract/core/tesseract-core-relaxedsimd-lstm.wasm.js",
+        "bytes": 3905767,
+        "sha256": "861a536cf9ef8e63cb644d57bab39c388f37f7d6b6f60024b741c5f6b39a59b3",
+        "source": "https://github.com/naptha/tesseract.js",
+        "license": "Apache-2.0"
+      }
+    ],
+    "languages": {
+      "chi_sim": {
+        "file": "tesseract/lang/chi_sim.traineddata.gz",
+        "bytes": 20159757,
+        "sha256": "59388039851e4d1293d729c183fd8c1fa9bbbb959eed996e945024671e68c1d6",
+        "source": "https://github.com/naptha/@tesseract.js-data",
+        "license": "Apache-2.0"
+      },
+      "eng": {
+        "file": "tesseract/lang/eng.traineddata.gz",
+        "bytes": 10923060,
+        "sha256": "ed350f3752f81ee8f38769edc14d92d997dababe23b565c59879372cc46a2468",
+        "source": "https://github.com/naptha/@tesseract.js-data",
+        "license": "Apache-2.0"
+      },
+      "jpn": {
+        "file": "tesseract/lang/jpn.traineddata.gz",
+        "bytes": 16163676,
+        "sha256": "70304835d33b4feacf5faa60f56176578b64a03de2eeb0801539a3f6e7807ccc",
+        "source": "https://github.com/naptha/@tesseract.js-data",
+        "license": "Apache-2.0"
+      }
+    }
+  }
+}

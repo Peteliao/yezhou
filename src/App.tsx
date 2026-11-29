@@ -34,7 +34,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { analyzePdf } from "./lib/pdf";
+import { abortable, analyzePdf } from "./lib/pdf";
 import { convertPdfToEpub } from "./lib/epub";
 import {
   clearLayoutModelCache,
@@ -52,7 +52,7 @@ import type {
 } from "./types";
 
 type Phase = "empty" | "analyzing" | "ready" | "converting" | "result";
-type ModelKey = "ocr" | "layout";
+type ModelKey = "ocr-tiny" | "ocr-mobile" | "layout";
 
 const INITIAL_PROGRESS: ConversionProgress = {
   stage: "idle",
@@ -190,7 +190,8 @@ function ModelCard({
   onPrepare: () => void;
   onClear: () => void;
 }) {
-  const cached = Boolean(cache?.entries);
+  const cached = Boolean(cache?.complete);
+  const partial = Boolean(cache?.entries && !cache.complete);
   return (
     <article className={`model-card ${preparing ? "is-preparing" : ""}`}>
       <div className="model-card-head">
@@ -204,14 +205,14 @@ function ModelCard({
       <div className="model-card-foot">
         <span className={`cache-status ${cached ? "is-cached" : ""}`}>
           {cached ? <CheckCircle2 size={14} /> : <CloudDownload size={14} />}
-          {cache === null ? "检查缓存中…" : cached ? `已缓存 · ${formatBytes(cache.bytes)}` : cache.supported ? "尚未缓存" : "当前浏览器不支持持久缓存"}
+          {cache === null ? "检查缓存中…" : cached ? `已缓存 · ${formatBytes(cache.bytes)}` : partial ? `已缓存 ${cache.entries} / ${cache.totalEntries} 项` : cache.supported ? "尚未缓存" : "当前浏览器不支持持久缓存"}
         </span>
         <div className="model-card-actions">
           <button type="button" className="small-button" onClick={onPrepare} disabled={preparing || cached}>
             {preparing ? <LoaderCircle size={14} className="spin" /> : cached ? <Check size={14} /> : <Download size={14} />}
-            {preparing ? "准备中" : cached ? "已就绪" : "下载并缓存"}
+            {preparing ? "准备中" : cached ? "已就绪" : partial ? "继续下载" : "下载并缓存"}
           </button>
-          <button type="button" className="icon-button" aria-label={`清理${title}缓存`} onClick={onClear} disabled={!cached || preparing}>
+          <button type="button" className="icon-button" aria-label={`清理${title}缓存`} onClick={onClear} disabled={!cache?.entries || preparing}>
             <Trash2 size={15} />
           </button>
         </div>
@@ -236,7 +237,8 @@ export default function App() {
   const [modelOpen, setModelOpen] = useState(false);
   const [modelCacheLoading, setModelCacheLoading] = useState(false);
   const [modelCacheError, setModelCacheError] = useState("");
-  const [ocrCache, setOcrCache] = useState<ModelCacheInfo | null>(null);
+  const [ocrTinyCache, setOcrTinyCache] = useState<ModelCacheInfo | null>(null);
+  const [ocrMobileCache, setOcrMobileCache] = useState<ModelCacheInfo | null>(null);
   const [layoutCache, setLayoutCache] = useState<ModelCacheInfo | null>(null);
   const [preparingModel, setPreparingModel] = useState<ModelKey | null>(null);
   const [modelProgress, setModelProgress] = useState<{ message: string; percent: number | null } | null>(null);
@@ -278,10 +280,15 @@ export default function App() {
   const refreshModelCache = useCallback(async () => {
     setModelCacheLoading(true);
     setModelCacheError("");
-    const [ocrResult, layoutResult] = await Promise.allSettled([getPaddleModelCacheInfo(), getLayoutModelCacheInfo()]);
-    if (ocrResult.status === "fulfilled") setOcrCache(ocrResult.value);
+    const [tinyResult, mobileResult, layoutResult] = await Promise.allSettled([
+      getPaddleModelCacheInfo("tiny"),
+      getPaddleModelCacheInfo("mobile"),
+      getLayoutModelCacheInfo(),
+    ]);
+    if (tinyResult.status === "fulfilled") setOcrTinyCache(tinyResult.value);
+    if (mobileResult.status === "fulfilled") setOcrMobileCache(mobileResult.value);
     if (layoutResult.status === "fulfilled") setLayoutCache(layoutResult.value);
-    const failures = [ocrResult, layoutResult].filter((item) => item.status === "rejected");
+    const failures = [tinyResult, mobileResult, layoutResult].filter((item) => item.status === "rejected");
     if (failures.length) setModelCacheError("部分模型缓存状态读取失败，仍可继续下载。");
     setModelCacheLoading(false);
   }, []);
@@ -390,13 +397,15 @@ export default function App() {
     const controller = new AbortController();
     abortRef.current = controller;
     try {
-      const nextResult = await convertPdfToEpub(
+      const nextResult = await abortable(convertPdfToEpub(
         file,
         { ...settings, title: settings.title.trim(), author: settings.author.trim() },
         analysis,
-        setProgress,
+        (progress) => {
+          if (!controller.signal.aborted) setProgress(progress);
+        },
         controller.signal,
-      );
+      ), controller.signal);
       setResult(nextResult);
       setDownloadUrl(URL.createObjectURL(nextResult.blob));
       setPhase("result");
@@ -419,14 +428,16 @@ export default function App() {
     modelAbortRef.current = controller;
     setPreparingModel(kind);
     setModelCacheError("");
-    setModelProgress({ message: kind === "ocr" ? "正在准备飞桨 OCR 模型" : "正在检查版面分析能力", percent: null });
+    const ocrVariant = kind === "ocr-tiny" ? "tiny" : "mobile";
+    const modelLabel = ocrVariant === "tiny" ? "轻量" : "标准";
+    setModelProgress({ message: kind === "layout" ? "正在检查版面分析能力" : `正在准备飞桨 OCR ${modelLabel}模型`, percent: null });
     try {
-      if (kind === "ocr") {
+      if (kind !== "layout") {
         const { createPaddleOcrEngine, disposeOcrEngine } = await import("./lib/ocr");
-        const engine = await createPaddleOcrEngine(settings, (modelProgress) => {
+        const engine = await createPaddleOcrEngine({ ...settings, ocrModel: ocrVariant }, (modelProgress) => {
           if (controller.signal.aborted) return;
           setModelProgress({
-            message: modelProgress.cached ? "飞桨 OCR 模型已命中缓存" : "正在下载飞桨 OCR 模型",
+            message: modelProgress.cached ? `飞桨 OCR ${modelLabel}模型已命中缓存` : `正在下载飞桨 OCR ${modelLabel}模型`,
             percent: modelProgress.totalBytes ? Math.min(100, (modelProgress.loadedBytes / modelProgress.totalBytes) * 100) : null,
           });
         }, controller.signal);
@@ -462,7 +473,7 @@ export default function App() {
 
   const prepareRequiredModels = async () => {
     const required: ModelKey[] = [];
-    if (settings.ocr) required.push("ocr");
+    if (settings.ocr) required.push(settings.ocrModel === "tiny" ? "ocr-tiny" : "ocr-mobile");
     if (settings.layoutAnalysis && settings.mode !== "image") required.push("layout");
     if (!required.length) {
       setModelCacheError("当前转换设置无需下载模型。");
@@ -477,8 +488,8 @@ export default function App() {
     if (preparingModel) return;
     setModelCacheError("");
     try {
-      if (kind === "ocr") await clearPaddleModelCache();
-      else await clearLayoutModelCache();
+      if (kind === "layout") await clearLayoutModelCache();
+      else await clearPaddleModelCache(kind === "ocr-tiny" ? "tiny" : "mobile");
       setModelProgress({ message: "缓存已清理，下次使用会重新下载", percent: null });
       await refreshModelCache();
     } catch (cacheError) {
@@ -580,7 +591,7 @@ export default function App() {
               <div className="upload-bottom">
                 <div><FileText size={18} /><span><strong>文字版 PDF</strong><small>提取段落，生成可自适应屏幕的 EPUB</small></span></div>
                 <div><Image size={18} /><span><strong>扫描与混合版 PDF</strong><small>飞桨 OCR 添加可搜索文字，保留插图与复杂页面</small></span></div>
-                <div><Languages size={18} /><span><strong>中英日识别</strong><small>自动选择轻量或标准模型，本地缓存后续复用</small></span></div>
+                <div><Languages size={18} /><span><strong>中英日识别</strong><small>轻量与标准模型可分别下载、独立缓存</small></span></div>
               </div>
             </div>
 
@@ -596,7 +607,7 @@ export default function App() {
                 <span><strong>模型下载与缓存</strong><small>提前准备，转换时无需等待</small></span>
                 <ArrowUpRight size={17} />
               </button>
-              <div className="privacy-note"><ShieldCheck size={16} /><span>PDF 不会上传。只有 OCR 与版面模型需要从网络下载。</span></div>
+              <div className="privacy-note"><ShieldCheck size={16} /><span>PDF 不会上传。仅首次下载开源模型与运行时资源。</span></div>
             </aside>
           </section>
         ) : (
@@ -779,25 +790,36 @@ export default function App() {
               <div><span className="drawer-icon"><Database size={20} /></span><div><small>MODEL MANAGER</small><h2 id="model-title">模型下载与缓存</h2></div></div>
               <button type="button" className="modal-close" aria-label="关闭模型管理" onClick={closeModelManager}><X size={19} /></button>
             </div>
-            <p className="drawer-intro">提前下载模型，转换时即可直接使用。只下载模型文件，不会上传你的 PDF。</p>
+            <p className="drawer-intro">所有模型均随开源仓库发布，并从站点的 <code>/models/</code> 目录加载。可分别准备 OCR 与版面模型，不会上传你的 PDF。</p>
             {modelCacheLoading && <div className="cache-loading"><LoaderCircle size={15} className="spin" /> 正在检查本地缓存…</div>}
             {modelCacheError && <div className="drawer-error" role="alert"><AlertTriangle size={15} />{modelCacheError}</div>}
             <div className="model-list">
               <ModelCard
                 icon={<ScanText size={20} />}
-                title="飞桨 OCR"
-                description={settings.ocrModel === "tiny" ? "PP-OCRv6 轻量检测 + 识别" : "PP-OCRv5 标准检测 + 识别"}
-                size={settings.ocrModel === "tiny" ? "约 6.3 MB" : "约 21.5 MB"}
-                cache={ocrCache}
-                required={needsOcr}
-                preparing={preparingModel === "ocr"}
-                onPrepare={() => void prepareModel("ocr")}
-                onClear={() => void clearModelCache("ocr")}
+                title="飞桨 OCR · 轻量"
+                description="PP-OCRv6 tiny · 适合速度优先与一般清晰度"
+                size="约 6.3 MB"
+                cache={ocrTinyCache}
+                required={needsOcr && settings.ocrModel === "tiny"}
+                preparing={preparingModel === "ocr-tiny"}
+                onPrepare={() => void prepareModel("ocr-tiny")}
+                onClear={() => void clearModelCache("ocr-tiny")}
+              />
+              <ModelCard
+                icon={<ScanText size={20} />}
+                title="飞桨 OCR · 标准"
+                description="PP-OCRv5 mobile · 适合低清扫描与复杂文本"
+                size="约 21.5 MB"
+                cache={ocrMobileCache}
+                required={needsOcr && settings.ocrModel === "mobile"}
+                preparing={preparingModel === "ocr-mobile"}
+                onPrepare={() => void prepareModel("ocr-mobile")}
+                onClear={() => void clearModelCache("ocr-mobile")}
               />
               <ModelCard
                 icon={<BookOpenText size={20} />}
                 title="智能版面分析"
-                description="PP-DocLayoutV3 · WebGPU / WASM 自动回退"
+                description="PP-DocLayoutV3 FP16 · 40.0 MB + 34.3 MB 分片 · WebGPU / WASM 自动回退"
                 size="约 74 MB"
                 cache={layoutCache}
                 required={needsLayout}

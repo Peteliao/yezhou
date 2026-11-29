@@ -1,5 +1,6 @@
 import type { PDFDocumentProxy, PDFPageProxy } from "pdfjs-dist";
-import type { DocLayoutDetector, DocLayoutProgressEvent, LayoutDetection } from "web-sdk-pp-doclayoutv3";
+import type { BackendPreference, DocLayoutDetector, DocLayoutProgressEvent, LayoutDetection } from "web-sdk-pp-doclayoutv3";
+import { loadLayoutModel } from "./models";
 import {
   abortable,
   extractPageLines,
@@ -67,6 +68,7 @@ const TEXT_LABELS = new Set([
 ]);
 const FIGURE_LABELS = new Set(["image", "chart"]);
 const COMPLEX_LABELS = new Set(["table", "formula"]);
+const LAYOUT_INFERENCE_TIMEOUT_MS = 60_000;
 
 function clamp(value: number, min = 0, max = 1): number {
   return Math.min(max, Math.max(min, value));
@@ -331,11 +333,27 @@ export async function createLayoutDetector(
   onProgress: ProgressHandler,
   totalPages: number,
   signal?: AbortSignal,
+  backend: BackendPreference = "auto",
 ): Promise<DocLayoutDetector> {
   const { createDocLayout } = await import("web-sdk-pp-doclayoutv3");
+  const model = await loadLayoutModel((progress) => {
+    throwIfAborted(signal);
+    const percent = progress.totalBytes ? progress.loadedBytes / progress.totalBytes : 0;
+    onProgress({
+      stage: "processing",
+      percent: 2 + percent * 6,
+      currentPage: 0,
+      totalPages,
+      message: progress.cached
+        ? `版面分析模型已命中缓存 · 分片 ${progress.chunkIndex} / ${progress.chunkCount}`
+        : `正在下载版面分析模型 · 分片 ${progress.chunkIndex} / ${progress.chunkCount} · ${Math.round(percent * 100)}%`,
+    });
+  }, signal);
+  throwIfAborted(signal);
   return createDocLayout({
-    backend: "auto",
-    precision: "auto",
+    model,
+    backend,
+    precision: "fp16",
     allowFallback: true,
     cache: true,
     signal,
@@ -370,8 +388,18 @@ export async function detectLayoutPage(
     ? { canvas, width: canvas.width, height: canvas.height }
     : await renderPdfPageCanvas(page, { targetWidth: 1000 });
   try {
-    const result = await abortable(detector.detect(rendered.canvas, { signal, threshold: 0.35 }), signal);
-    return { textPage, regions: normalizeRegions(result.detections, rendered.width, rendered.height) };
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const result = await abortable(Promise.race([
+        detector.detect(rendered.canvas, { signal, threshold: 0.35 }),
+        new Promise<never>((_, reject) => {
+          timeout = setTimeout(() => reject(new Error("版面分析超时")), LAYOUT_INFERENCE_TIMEOUT_MS);
+        }),
+      ]), signal);
+      return { textPage, regions: normalizeRegions(result.detections, rendered.width, rendered.height) };
+    } finally {
+      if (timeout) clearTimeout(timeout);
+    }
   } finally {
     if (!canvas) {
       rendered.canvas.width = 1;
@@ -382,10 +410,29 @@ export async function detectLayoutPage(
 
 export async function disposeLayoutDetector(detector: DocLayoutDetector | null): Promise<void> {
   if (!detector) return;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
-    await detector.dispose();
-  } catch {
-    // Cleanup must not turn a successful conversion into a failure.
+    await Promise.race([
+      detector.dispose().catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timeout = setTimeout(resolve, 1500);
+      }),
+    ]);
+  } finally {
+    if (timeout) clearTimeout(timeout);
+    const executor = (detector as unknown as { executor?: { dispose(): Promise<void> } }).executor;
+    if (!executor) return;
+    let forceTimeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        executor.dispose().catch(() => undefined),
+        new Promise<void>((resolve) => {
+          forceTimeout = setTimeout(resolve, 1500);
+        }),
+      ]);
+    } finally {
+      if (forceTimeout) clearTimeout(forceTimeout);
+    }
   }
 }
 
@@ -397,7 +444,20 @@ export async function extractLayoutAwareTextPages(
 ): Promise<LayoutExtractionResult> {
   let detector: DocLayoutDetector | null = null;
   try {
-    detector = await createLayoutDetector(onProgress, doc.numPages, signal);
+    try {
+      detector = await createLayoutDetector(onProgress, doc.numPages, signal);
+    } catch (error) {
+      throwIfAborted(signal);
+      if (isAbortError(error) || !("gpu" in navigator)) throw error;
+      onProgress({
+        stage: "processing",
+        percent: 8,
+        currentPage: 0,
+        totalPages: doc.numPages,
+        message: "WebGPU 版面分析启动失败，正在切换 WASM",
+      });
+      detector = await createLayoutDetector(onProgress, doc.numPages, signal, "wasm");
+    }
     throwIfAborted(signal);
 
     const pages: PdfTextPage[] = [];

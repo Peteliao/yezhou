@@ -62,6 +62,8 @@ interface FigureAsset {
 const XML_DECLARATION = '<?xml version="1.0" encoding="utf-8"?>';
 const EPUB_NS = "http://www.idpf.org/2007/ops";
 const XHTML_NS = "http://www.w3.org/1999/xhtml";
+const OCR_INFERENCE_TIMEOUT_MS = 60_000;
+const OCR_INITIALIZATION_TIMEOUT_MS = 60_000;
 
 function cleanXml(value: string): string {
   return value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, "");
@@ -422,6 +424,20 @@ function isAbortError(error: unknown): boolean {
   return error instanceof DOMException && error.name === "AbortError";
 }
 
+async function withTimeout<T>(promise: Promise<T>, milliseconds: number, message: string): Promise<T> {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => reject(new Error(message)), milliseconds);
+      }),
+    ]);
+  } finally {
+    if (timeout) clearTimeout(timeout);
+  }
+}
+
 async function mergePaddleLines(native: PdfLine[], ocr: PdfLine[]): Promise<PdfLine[]> {
   const { mergeNativeAndOcrLines } = await import("./ocr");
   return mergeNativeAndOcrLines(native, ocr);
@@ -445,6 +461,7 @@ async function addHybridBook(
   let ocrModule: OcrModule | null = null;
   let ocrEngine: PageOcrEngine | null = null;
   let layoutFailed = false;
+  let layoutFallbackAttempted = false;
   let ocrFailed = false;
   let layoutWarningAdded = false;
   let ocrWarningAdded = false;
@@ -461,6 +478,23 @@ async function addHybridBook(
     } catch (error) {
       throwIfAborted(signal);
       if (isAbortError(error)) throw error;
+      if (!layoutFallbackAttempted && "gpu" in navigator) {
+        layoutFallbackAttempted = true;
+        onProgress({
+          stage: "preparing",
+          percent: 8,
+          currentPage: 0,
+          totalPages,
+          message: "WebGPU 版面分析启动失败，正在切换 WASM",
+        });
+        try {
+          detector = await createLayoutDetector(onProgress, totalPages, signal, "wasm");
+          return detector;
+        } catch (fallbackError) {
+          throwIfAborted(signal);
+          if (isAbortError(fallbackError)) throw fallbackError;
+        }
+      }
       layoutFailed = true;
       if (!layoutWarningAdded) {
         warnings.push("版面分析未能完成，复杂页面将保留原版，文字页按基础方式重排。");
@@ -475,14 +509,18 @@ async function addHybridBook(
     try {
       const module = ocrModule ?? await import("./ocr");
       ocrModule = module;
-      ocrEngine = await module.createPaddleOcrEngine(settings, (modelProgress) => {
-        const message = modelProgress.cached
-          ? "正在使用缓存的飞桨 OCR 模型"
-          : modelProgress.totalBytes > 0
-            ? `正在下载飞桨 OCR 模型 · ${Math.min(100, Math.round(modelProgress.loadedBytes / modelProgress.totalBytes * 100))}%`
-            : "正在下载飞桨 OCR 模型";
-        onProgress({ stage: "preparing", percent: 3, currentPage: 0, totalPages, message });
-      }, signal);
+      ocrEngine = await abortable(withTimeout(
+        module.createPaddleOcrEngine(settings, (modelProgress) => {
+          const message = modelProgress.cached
+            ? "正在使用缓存的飞桨 OCR 模型"
+            : modelProgress.totalBytes > 0
+              ? `正在下载飞桨 OCR 模型 · ${Math.min(100, Math.round(modelProgress.loadedBytes / modelProgress.totalBytes * 100))}%`
+              : "正在下载飞桨 OCR 模型";
+          onProgress({ stage: "preparing", percent: 3, currentPage: 0, totalPages, message });
+        }, signal),
+        OCR_INITIALIZATION_TIMEOUT_MS,
+        "飞桨 OCR 初始化超时",
+      ), signal);
       onProgress({ stage: "preparing", percent: 15, currentPage: 0, totalPages, message: "飞桨 OCR 引擎已就绪" });
       return ocrEngine;
     } catch (error) {
@@ -491,9 +529,13 @@ async function addHybridBook(
       try {
         const module = ocrModule ?? await import("./ocr");
         ocrModule = module;
-        ocrEngine = await module.createTesseractOcrEngine(settings, (message) => {
-          onProgress({ stage: "preparing", percent: 3, currentPage: 0, totalPages, message });
-        }, signal);
+        ocrEngine = await abortable(withTimeout(
+          module.createTesseractOcrEngine(settings, (message) => {
+            onProgress({ stage: "preparing", percent: 3, currentPage: 0, totalPages, message });
+          }, signal),
+          OCR_INITIALIZATION_TIMEOUT_MS,
+          "兼容 OCR 初始化超时",
+        ), signal);
         if (!ocrWarningAdded) {
           warnings.push("飞桨 OCR 加载失败，已改用 Tesseract 兼容识别。");
           ocrWarningAdded = true;
@@ -523,7 +565,7 @@ async function addHybridBook(
           percent: 15 + (pageNumber / totalPages) * 70,
           currentPage: pageNumber,
           totalPages,
-          message: `正在分析第 ${pageNumber} / ${totalPages} 页`,
+          message: `正在分析版面 · 第 ${pageNumber} / ${totalPages} 页`,
         });
         rendered = await renderPdfPage(page, { dpi: settings.dpi, quality: settings.quality });
         let textPage = await extractPageLines(page, pageNumber);
@@ -532,15 +574,37 @@ async function addHybridBook(
         const layoutDetector = await ensureLayout();
         if (layoutDetector) {
           try {
-            const layoutPage = await detectLayoutPage(layoutDetector, page, pageNumber, rendered.canvas, signal);
+            let layoutPage: Awaited<ReturnType<typeof detectLayoutPage>>;
+            try {
+              layoutPage = await detectLayoutPage(layoutDetector, page, pageNumber, rendered.canvas, signal);
+            } catch (error) {
+              throwIfAborted(signal);
+              if (isAbortError(error)) throw error;
+              if (layoutFallbackAttempted || layoutDetector.runtime.backend === "wasm") throw error;
+              layoutFallbackAttempted = true;
+              onProgress({
+                stage: "processing",
+                percent: 15 + (pageNumber / totalPages) * 70,
+                currentPage: pageNumber,
+                totalPages,
+                message: "WebGPU 版面推理失败，正在切换 WASM 重试",
+              });
+              await disposeLayoutDetector(layoutDetector);
+              detector = null;
+              detector = await createLayoutDetector(onProgress, totalPages, signal, "wasm");
+              layoutPage = await detectLayoutPage(detector, page, pageNumber, rendered.canvas, signal);
+            }
             textPage = layoutPage.textPage;
             regions = layoutPage.regions;
           } catch (error) {
             throwIfAborted(signal);
             if (isAbortError(error)) throw error;
             pageLayoutFailed = true;
+            layoutFailed = true;
+            await disposeLayoutDetector(detector);
+            detector = null;
             if (!layoutWarningAdded) {
-              warnings.push("部分页面版面分析失败，这些页面已按基础规则处理。");
+              warnings.push("部分页面版面分析失败，复杂页面将保留原版，文字页按基础方式重排。");
               layoutWarningAdded = true;
             }
           }
@@ -553,7 +617,18 @@ async function addHybridBook(
           const engine = await ensureOcr();
           if (engine) {
             try {
-              const ocrLines = await engine.recognize(rendered.canvas, textPage.width, textPage.height, signal);
+              onProgress({
+                stage: "processing",
+                percent: 15 + (pageNumber / totalPages) * 70,
+                currentPage: pageNumber,
+                totalPages,
+                message: `正在识别文字 · 第 ${pageNumber} / ${totalPages} 页`,
+              });
+              const ocrLines = await abortable(withTimeout(
+                engine.recognize(rendered.canvas, textPage.width, textPage.height, signal),
+                OCR_INFERENCE_TIMEOUT_MS,
+                "OCR 识别超时",
+              ), signal);
               lines = engine.label === "飞桨 PaddleOCR"
                 ? await mergePaddleLines(lines, ocrLines)
                 : nativeLength < 24
@@ -562,6 +637,10 @@ async function addHybridBook(
             } catch (error) {
               throwIfAborted(signal);
               if (isAbortError(error)) throw error;
+              ocrFailed = true;
+              const module = ocrModule ?? await import("./ocr");
+              await module.disposeOcrEngine(ocrEngine);
+              ocrEngine = null;
               if (!ocrWarningAdded) {
                 warnings.push("部分页面 OCR 识别失败，未识别的页面仍保留原始图像或文字层。");
                 ocrWarningAdded = true;
@@ -703,6 +782,16 @@ export async function convertPdfToEpub(
     onProgress({ stage: "done", percent: 100, currentPage: result.pageCount, totalPages: result.pageCount, message: "转换完成" });
     return { blob, filename: safeFilename(settings.title), size: blob.size, pageCount: result.pageCount, mode: result.mode, chapters: entries, warnings };
   } finally {
-    await task.destroy();
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        task.destroy().catch(() => undefined),
+        new Promise<void>((resolve) => {
+          timeout = setTimeout(resolve, 1500);
+        }),
+      ]);
+    } finally {
+      if (timeout) clearTimeout(timeout);
+    }
   }
 }

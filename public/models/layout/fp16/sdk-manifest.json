@@ -1,0 +1,142 @@
+{
+  "input": {
+    "dtype": "float32",
+    "name": "pixel_values",
+    "shape": [
+      1,
+      3,
+      800,
+      800
+    ]
+  },
+  "labels": [
+    "abstract",
+    "algorithm",
+    "aside_text",
+    "chart",
+    "content",
+    "formula",
+    "doc_title",
+    "figure_title",
+    "footer",
+    "footer",
+    "footnote",
+    "formula_number",
+    "header",
+    "header",
+    "image",
+    "formula",
+    "number",
+    "paragraph_title",
+    "reference",
+    "reference_content",
+    "seal",
+    "table",
+    "text",
+    "text",
+    "vision_footnote"
+  ],
+  "minSdkVersion": "1.0.0",
+  "model": {
+    "architecture": "PPDocLayoutV3ForObjectDetection",
+    "id": "pp-doclayoutv3",
+    "modelType": "pp_doclayout_v3",
+    "parameterCount": 33175165,
+    "version": "1.0.2"
+  },
+  "outputs": [
+    {
+      "dtype": "float32",
+      "name": "logits",
+      "shape": [
+        1,
+        300,
+        25
+      ]
+    },
+    {
+      "dtype": "float32",
+      "name": "pred_boxes",
+      "shape": [
+        1,
+        300,
+        4
+      ]
+    },
+    {
+      "dtype": "float32",
+      "name": "order_logits",
+      "shape": [
+        1,
+        300,
+        300
+      ]
+    },
+    {
+      "dtype": "float32",
+      "name": "out_masks",
+      "shape": [
+        1,
+        300,
+        200,
+        200
+      ]
+    }
+  ],
+  "preprocessing": {
+    "doNormalize": true,
+    "doRescale": true,
+    "doResize": true,
+    "imageMean": [
+      0,
+      0,
+      0
+    ],
+    "imageStd": [
+      1,
+      1,
+      1
+    ],
+    "resample": 3,
+    "rescaleFactor": 0.00392156862745098,
+    "size": {
+      "height": 800,
+      "width": 800
+    }
+  },
+  "schemaVersion": 1,
+  "source": {
+    "files": {
+      "config.json": "4aeed1ded82e4d18a3801a2f771ff31648ba302d1e736cafb065d666b1d3d131",
+      "inference.yml": "aa6afd4938b83e97a14a9d7da39deecfc16ad0f8be103316fa578cc3b2a89f09",
+      "model.safetensors": "5ea422c6cc5fe759a47e1357c35639b58173508e025a3131cbe4b6ac59e2b85e",
+      "preprocessor_config.json": "3b9074dd30b642c406309e21f030b496a948a6baedb02dfb72d6d1b4ef03c47b"
+    },
+    "license": "Apache-2.0",
+    "name": "PaddlePaddle/PP-DocLayoutV3_safetensors",
+    "url": "https://huggingface.co/PaddlePaddle/PP-DocLayoutV3_safetensors"
+  },
+  "variantPriority": [
+    "fp16"
+  ],
+  "variants": [
+    {
+      "backendCompatibility": [
+        "wasm",
+        "webgpu"
+      ],
+      "bytes": 74279796,
+      "filename": "model-fp16.onnx",
+      "id": "fp16",
+      "opset": 18,
+      "precision": "fp16",
+      "sha256": "463ba56faa555baf84271b4002b33b0c5fcc50776fe4f39344235eccb72073f2",
+      "url": "https://peteliao.github.io/yezhou/models/layout/fp16/model-fp16.onnx",
+      "validation": {
+        "included": true,
+        "pass": true,
+        "report": "tools/model-pipeline/reports/1.0.2/variant-validation.json"
+      }
+    }
+  ]
+}

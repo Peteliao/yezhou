@@ -2,7 +2,13 @@ import { PaddleOCR, type OcrResult } from "@paddleocr/paddleocr-js";
 import type { PSM } from "tesseract.js";
 import type { ConversionSettings } from "../types";
 import { abortable, meaningfulLength, throwIfAborted, type PdfLine } from "./pdf";
-import { PADDLE_MODEL_CACHE } from "./models";
+import {
+  PADDLE_MODEL_CACHE,
+  getOcrModelPackage,
+  modelAssetUrl,
+  verifyModelBlob,
+  type ModelFileInfo,
+} from "./models";
 
 export interface OcrModelProgress {
   loadedBytes: number;
@@ -14,15 +20,18 @@ export interface PageOcrEngine {
   label: string;
   recognize: (canvas: HTMLCanvasElement, pageWidth: number, pageHeight: number, signal?: AbortSignal) => Promise<PdfLine[]>;
   dispose: () => Promise<void>;
+  forceDispose?: () => void | Promise<void>;
 }
 
 type PaddleOcrInstance = Awaited<ReturnType<typeof PaddleOCR.create>>;
 
 function createCachedModelFetch(
   onProgress: (progress: OcrModelProgress) => void,
+  expectedFiles: ModelFileInfo[],
   signal?: AbortSignal,
 ): typeof fetch {
   const downloads = new Map<string, { loaded: number; total: number }>();
+  const expectedByUrl = new Map(expectedFiles.map((file) => [modelAssetUrl(file.file), file]));
   let cache: Cache | null = null;
   let cacheReady: Promise<Cache | null>;
 
@@ -53,9 +62,16 @@ function createCachedModelFetch(
     if (cache) {
       const cachedResponse = await cache.match(url);
       if (cachedResponse) {
-        downloads.set(url, { loaded: 0, total: 0 });
-        report(true);
-        return cachedResponse.clone();
+        const blob = await cachedResponse.blob();
+        const expected = expectedByUrl.get(url);
+        try {
+          if (expected) await verifyModelBlob(blob, expected);
+          downloads.set(url, { loaded: blob.size, total: blob.size });
+          report(true);
+          return new Response(blob, { status: cachedResponse.status, headers: cachedResponse.headers });
+        } catch {
+          await cache.delete(url);
+        }
       }
     }
 
@@ -66,27 +82,29 @@ function createCachedModelFetch(
     downloads.set(url, download);
     report(false);
 
+    let body: Blob;
     if (!response.body) {
-      const bytes = new Uint8Array(await response.arrayBuffer());
-      download.loaded = bytes.byteLength;
-      download.total = bytes.byteLength;
+      body = await response.blob();
+      download.loaded = body.size;
+      download.total = body.size;
       report(false);
-      return new Response(bytes, { status: response.status, headers: response.headers });
+    } else {
+      const reader = response.body.getReader();
+      const chunks: Uint8Array[] = [];
+      while (true) {
+        throwIfAborted(signal);
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        chunks.push(value);
+        download.loaded += value.byteLength;
+        report(false);
+      }
+      body = new Blob(chunks as BlobPart[], { type: response.headers.get("content-type") ?? "application/octet-stream" });
     }
 
-    const reader = response.body.getReader();
-    const chunks: Uint8Array[] = [];
-    while (true) {
-      throwIfAborted(signal);
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      chunks.push(value);
-      download.loaded += value.byteLength;
-      report(false);
-    }
-
-    const body = new Blob(chunks as BlobPart[], { type: response.headers.get("content-type") ?? "application/octet-stream" });
+    const expected = expectedByUrl.get(url);
+    if (expected) await verifyModelBlob(body, expected);
     const result = new Response(body, { status: response.status, headers: response.headers });
     if (cache) {
       try {
@@ -107,7 +125,10 @@ export async function createPaddleOcr(
   signal?: AbortSignal,
 ): Promise<PaddleOcrInstance> {
   onProgress({ loadedBytes: 0, totalBytes: 0, cached: false });
-  const modelFetch = createCachedModelFetch(onProgress, signal);
+  const model = await getOcrModelPackage(settings.ocrModel);
+  const modelFetch = createCachedModelFetch(onProgress, [model.det, model.rec], signal);
+  const detAsset = { url: modelAssetUrl(model.det.file) };
+  const recAsset = { url: modelAssetUrl(model.rec.file) };
   const ortOptions = {
     backend: "auto",
     wasmPaths: new URL("ort/", document.baseURI).href,
@@ -119,6 +140,8 @@ export async function createPaddleOcr(
     ? {
         textDetectionModelName: "PP-OCRv6_tiny_det",
         textRecognitionModelName: "PP-OCRv6_tiny_rec",
+        textDetectionModelAsset: detAsset,
+        textRecognitionModelAsset: recAsset,
         ortOptions,
         fetch: modelFetch,
         textDetectionBatchSize: 1,
@@ -129,6 +152,10 @@ export async function createPaddleOcr(
     : {
         lang: settings.ocrLanguage,
         ocrVersion: "PP-OCRv5",
+        textDetectionModelName: "PP-OCRv5_mobile_det",
+        textRecognitionModelName: "PP-OCRv5_mobile_rec",
+        textDetectionModelAsset: detAsset,
+        textRecognitionModelAsset: recAsset,
         ortOptions,
         fetch: modelFetch,
         textDetectionBatchSize: 1,
@@ -197,6 +224,10 @@ export async function createPaddleOcrEngine(
     dispose: async () => {
       await ocr.dispose();
     },
+    forceDispose: () => {
+      const transport = (ocr as unknown as { transportClient?: { dispose(): void } }).transportClient;
+      transport?.dispose();
+    },
   };
 }
 
@@ -207,7 +238,11 @@ export async function createTesseractOcrEngine(
 ): Promise<PageOcrEngine> {
   const { createWorker } = await import("tesseract.js");
   const language = settings.ocrLanguage === "en" ? "eng" : settings.ocrLanguage === "japan" ? "jpn" : "chi_sim+eng";
+  const tesseractBase = new URL("models/tesseract/", document.baseURI);
   const worker = await abortable(createWorker(language, 1, {
+    workerPath: new URL("worker.min.js", tesseractBase).href,
+    corePath: new URL("core/", tesseractBase).href,
+    langPath: new URL("lang/", tesseractBase).href,
     logger: (message) => {
       if (message.status !== "recognizing text") {
         onStatus(`正在加载兼容 OCR · ${Math.round(message.progress * 100)}%`);
@@ -246,6 +281,9 @@ export async function createTesseractOcrEngine(
     dispose: async () => {
       await worker.terminate();
     },
+    forceDispose: async () => {
+      await worker.terminate();
+    },
   };
 }
 
@@ -270,7 +308,18 @@ export function mergeNativeAndOcrLines(native: PdfLine[], ocr: PdfLine[]): PdfLi
   return merged.sort((a, b) => (b.box?.y ?? 0) - (a.box?.y ?? 0) || a.x - b.x);
 }
 
-export function disposeOcrEngine(engine: PageOcrEngine | null): Promise<void> {
-  if (!engine) return Promise.resolve();
-  return engine.dispose().catch(() => undefined);
+export async function disposeOcrEngine(engine: PageOcrEngine | null): Promise<void> {
+  if (!engine) return;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      engine.dispose().catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timeout = setTimeout(resolve, 1500);
+      }),
+    ]);
+  } finally {
+    if (timeout) clearTimeout(timeout);
+    await Promise.resolve(engine.forceDispose?.()).catch(() => undefined);
+  }
 }

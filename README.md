@@ -31,6 +31,19 @@ npm run preview
 
 首次处理扫描 PDF 时，轻量 OCR 模型约 6.3 MB，版面模型约 74 MB。纯文字 PDF 默认无需下载模型。模型会被浏览器缓存，可在“模型与缓存”中提前准备或清理。
 
+## 模型托管与缓存
+
+所有运行所需的模型文件都随本仓库发布在 [`public/models/`](public/models/)，运行时从当前站点的 `/models/` 目录加载，不依赖第三方模型 CDN。文件来源、大小和 SHA-256 校验值记录在 [`public/models/manifest.json`](public/models/manifest.json)。
+
+| 模型 | 用途 | 大小 | 仓库文件 |
+| --- | --- | ---: | --- |
+| PP-OCRv6 tiny | 轻量 OCR | 约 6.3 MB | `public/models/ocr/` |
+| PP-OCRv5 mobile | 标准 OCR | 约 21.5 MB | `public/models/ocr/` |
+| PP-DocLayoutV3 FP16 | 智能版面与阅读顺序 | 约 74 MB | `public/models/layout/fp16/` |
+| Tesseract 兼容 OCR | PaddleOCR 失败时的兜底 | 按需加载语言包 | `public/models/tesseract/` |
+
+版面模型仅托管 FP16 精度，并拆分为 40.0 MB 与 34.3 MB 两个分片，单文件均低于 GitHub 的 50 MB 限制。浏览器按分片下载、校验并缓存，随后在本地组装完整模型；下载中断后可继续，损坏的缓存会自动删除并重新下载。轻量与标准 OCR 使用独立缓存状态，可分别准备和清理。
+
 ## 技术栈
 
 React、TypeScript、Vite、PDF.js、PaddleOCR.js、PP-DocLayoutV3、ONNX Runtime Web、Tesseract.js、JSZip。

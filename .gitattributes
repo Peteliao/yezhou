@@ -1,0 +1,5 @@
+*.bin binary
+*.onnx binary
+*.tar binary
+*.gz binary
+public/models/tesseract/**/*.js -text
