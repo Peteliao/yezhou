@@ -205,6 +205,23 @@ const IDENTITY_TRANSFORM: Transform = [1, 0, 0, 1, 0, 0];
 const UNIT_BOUNDS = [0, 1, 0, 1] as const;
 const AREA_SCANLINES = 512;
 const MAX_ANALYSIS_TEXT = 120_000;
+const ANALYSIS_FULL_PAGE_LIMIT = 32;
+const ANALYSIS_SAMPLE_LIMIT = 12;
+const ANALYSIS_CONCURRENCY = 2;
+
+export function selectAnalysisPages(pageCount: number, sampleLimit = ANALYSIS_SAMPLE_LIMIT): number[] {
+  const total = Math.max(0, Math.floor(pageCount));
+  if (total <= ANALYSIS_FULL_PAGE_LIMIT) {
+    return Array.from({ length: total }, (_, index) => index + 1);
+  }
+  const limit = Math.min(total, Math.max(2, Math.floor(sampleLimit)));
+  const selected = new Set<number>([1, total]);
+  const interiorCount = limit - 2;
+  for (let index = 1; index <= interiorCount; index += 1) {
+    selected.add(Math.round(1 + (total - 1) * index / (interiorCount + 1)));
+  }
+  return [...selected].sort((first, second) => first - second);
+}
 
 function clamp(value: number, min = 0, max = 1): number {
   return Math.min(max, Math.max(min, value));
@@ -805,16 +822,17 @@ export function summarizePdfProfiles(pageProfiles: PdfPageProfile[]): {
   totalNativeLength: number;
   verticalLength: number;
 } {
-  const pageCount = Math.max(1, pageProfiles.length);
-  const textCoverage = pageProfiles.filter((profile) => profile.nativeLength >= 24 || (profile.nativeLength >= 12 && !profile.hasImage)).length / pageCount;
-  const imageCoverage = pageProfiles.filter((profile) => profile.hasImage).length / pageCount;
-  const totalNativeLength = pageProfiles.reduce((total, profile) => total + profile.nativeLength, 0);
-  const verticalLength = pageProfiles.reduce((total, profile) => total + (profile.hasVerticalText ? profile.nativeLength : 0), 0);
+  const profiles = pageProfiles.filter(Boolean);
+  const pageCount = Math.max(1, profiles.length);
+  const textCoverage = profiles.filter((profile) => profile.nativeLength >= 24 || (profile.nativeLength >= 12 && !profile.hasImage)).length / pageCount;
+  const imageCoverage = profiles.filter((profile) => profile.hasImage).length / pageCount;
+  const totalNativeLength = profiles.reduce((total, profile) => total + profile.nativeLength, 0);
+  const verticalLength = profiles.reduce((total, profile) => total + (profile.hasVerticalText ? profile.nativeLength : 0), 0);
   return {
     textCoverage,
     imageCoverage,
     kind: classifyPdfKind(textCoverage, imageCoverage),
-    hasIllustrations: pageProfiles.some((profile) => profile.figures.length > 0),
+    hasIllustrations: profiles.some((profile) => profile.figures.length > 0),
     hasVerticalText: totalNativeLength >= 24 && verticalLength / totalNativeLength >= 0.35,
     totalNativeLength,
     verticalLength,
@@ -851,23 +869,34 @@ export async function analyzePdf(
       void error;
     }
 
-    for (let pageNumber = 1; pageNumber <= pageCount; pageNumber += 1) {
+    // Sampling selects sensible defaults; conversion profiles every page precisely.
+    const selectedPages = selectAnalysisPages(pageCount);
+    let completedPages = 0;
+    for (let offset = 0; offset < selectedPages.length; offset += ANALYSIS_CONCURRENCY) {
       throwIfAborted(signal);
-      onProgress?.(`正在检查第 ${pageNumber} / ${pageCount} 页`);
-      const page = await doc.getPage(pageNumber);
-      try {
-        const { textPage, profile, language } = await profilePdfPage(page, pageNumber, signal);
-        pageProfiles.push(profile);
-        const text = textPage.lines.map((line) => line.text).join("\n");
-        if (combinedText.length < MAX_ANALYSIS_TEXT) {
-          combinedText += `${combinedText ? "\n" : ""}${text}`.slice(0, MAX_ANALYSIS_TEXT - combinedText.length);
+      const batch = selectedPages.slice(offset, offset + ANALYSIS_CONCURRENCY);
+      onProgress?.(selectedPages.length === pageCount
+        ? `正在检查第 ${batch[0]} / ${pageCount} 页`
+        : `正在快速检查 · ${completedPages + 1} / ${selectedPages.length} 抽样页`);
+      await Promise.all(batch.map(async (pageNumber) => {
+        throwIfAborted(signal);
+        const page = await doc.getPage(pageNumber);
+        try {
+          const { textPage, profile, language } = await profilePdfPage(page, pageNumber, signal);
+          pageProfiles[pageNumber - 1] = profile;
+          const text = textPage.lines.map((line) => line.text).join("\n");
+          if (combinedText.length < MAX_ANALYSIS_TEXT) {
+            combinedText += `${combinedText ? "\n" : ""}${text}`.slice(0, MAX_ANALYSIS_TEXT - combinedText.length);
+          }
+          if (pageNumber === pageCount) lastText = text;
+          declaredLanguage ??= language;
+        } catch {
+          throwIfAborted(signal);
+        } finally {
+          page.cleanup();
         }
-        if (pageNumber === pageCount) lastText = text;
-        declaredLanguage ??= language;
-      } finally {
-        page.cleanup();
-      }
-      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      }));
+      completedPages += batch.length;
     }
 
     const summary = summarizePdfProfiles(pageProfiles);

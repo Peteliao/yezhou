@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { applyOutlineHeadings, linesToParagraphs, polygonUnionArea, type PdfTextPage } from "./pdf";
+import {
+  applyOutlineHeadings,
+  linesToParagraphs,
+  polygonUnionArea,
+  selectAnalysisPages,
+  summarizePdfProfiles,
+  type PdfTextPage,
+} from "./pdf";
+import type { PdfPageProfile } from "../types";
 
 function page(pageNumber: number, text: string): PdfTextPage {
   return {
@@ -37,4 +45,43 @@ test("foreground polygon union counts overlaps only once", () => {
     [[0, 0], [0.5, 0], [0.5, 0.5], [0, 0.5]],
     [[0.25, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75]],
   ]), 0.4375);
+});
+
+test("long PDF analysis uses a bounded stratified sample with both endpoints", () => {
+  assert.deepEqual(selectAnalysisPages(6), [1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(selectAnalysisPages(0), []);
+  const selected = selectAnalysisPages(454);
+  assert.equal(selected.length, 12);
+  assert.equal(selected[0], 1);
+  assert.equal(selected.at(-1), 454);
+  assert.equal(new Set(selected).size, selected.length);
+  assert.ok(selected.every((pageNumber, index) => index === 0 || pageNumber > selected[index - 1]));
+  assert.ok(selected[1] > 1 && selected.at(-2)! < 454);
+});
+
+test("sparse analysis profiles summarize sampled pages instead of empty slots", () => {
+  const profile = (pageNumber: number, nativeLength: number, hasImage: boolean): PdfPageProfile => ({
+    pageNumber,
+    route: nativeLength >= 24 ? "native" : "ocr",
+    nativeLength,
+    nativeQuality: nativeLength ? 0.96 : 0,
+    hasImage,
+    imageAreaRatio: hasImage ? 1 : 0,
+    textAreaRatio: hasImage ? 0 : 0.3,
+    vectorAreaRatio: 0,
+    textImageOverlapRatio: 0,
+    replacementRatio: 0,
+    sourceDpi: hasImage ? 210 : null,
+    hasVerticalText: false,
+    figures: [],
+    regions: [],
+  });
+  const profiles: PdfPageProfile[] = [];
+  profiles[0] = profile(1, 500, false);
+  profiles[453] = profile(454, 0, true);
+  const summary = summarizePdfProfiles(profiles);
+  assert.equal(profiles.length, 454);
+  assert.equal(summary.textCoverage, 0.5);
+  assert.equal(summary.imageCoverage, 0.5);
+  assert.equal(summary.kind, "mixed");
 });

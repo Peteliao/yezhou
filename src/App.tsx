@@ -357,12 +357,14 @@ export default function App() {
     }
 
     const requestId = ++analysisRequestRef.current;
+    const controller = new AbortController();
+    abortRef.current = controller;
     setPhase("analyzing");
     setAnalysisMessage("正在读取 PDF 结构");
     try {
       const header = await nextFile.slice(0, 5).text();
       if (header !== "%PDF-") throw new Error("文件头不是有效的 PDF 格式。");
-      const nextAnalysis = await analyzePdf(nextFile, setAnalysisMessage);
+      const nextAnalysis = await analyzePdf(nextFile, setAnalysisMessage, controller.signal);
       if (requestId !== analysisRequestRef.current) return;
       setFile(nextFile);
       setAnalysis(nextAnalysis);
@@ -384,9 +386,11 @@ export default function App() {
       });
       setPhase("ready");
     } catch (loadError) {
-      if (requestId !== analysisRequestRef.current) return;
+      if (controller.signal.aborted || requestId !== analysisRequestRef.current) return;
       setError(friendlyError(loadError));
       setPhase("empty");
+    } finally {
+      if (abortRef.current === controller) abortRef.current = null;
     }
   };
 
