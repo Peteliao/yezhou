@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { OPS } from "pdfjs-dist/legacy/build/pdf.mjs";
+import type { PDFPageProxy } from "pdfjs-dist";
 import {
   applyOutlineHeadings,
+  inspectPageImages,
   linesToParagraphs,
   polygonUnionArea,
   selectAnalysisPages,
@@ -57,6 +60,20 @@ test("long PDF analysis uses a bounded stratified sample with both endpoints", (
   assert.equal(new Set(selected).size, selected.length);
   assert.ok(selected.every((pageNumber, index) => index === 0 || pageNumber > selected[index - 1]));
   assert.ok(selected[1] > 1 && selected.at(-2)! < 454);
+});
+
+test("unresolved PDF image objects time out without blocking page analysis", { timeout: 5_000 }, async () => {
+  const page = {
+    getOperatorList: async () => ({ fnArray: [OPS.paintImageXObject], argsArray: [["img_p0_0"]] }),
+    getTextContent: async () => ({ items: [], styles: {} }),
+    getViewport: () => ({ width: 600, height: 800, transform: [1, 0, 0, 1, 0, 0] }),
+    objs: { get: () => undefined },
+  } as unknown as PDFPageProxy;
+  const startedAt = performance.now();
+  const result = await inspectPageImages(page, 0);
+  assert.equal(result.hasImage, true);
+  assert.equal(result.sourceDpi, null);
+  assert.ok(performance.now() - startedAt < 4_000);
 });
 
 test("sparse analysis profiles summarize sampled pages instead of empty slots", () => {

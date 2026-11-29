@@ -24,6 +24,9 @@ import {
 
 export { meaningfulLength } from "./algorithms";
 
+const PDF_OPERATION_TIMEOUT_MS = 15_000;
+const PDF_IMAGE_OBJECT_TIMEOUT_MS = 2_000;
+
 function pdfAssetRoot(): string {
   return new URL("pdfjs/", document.baseURI).href;
 }
@@ -89,6 +92,21 @@ export function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise
       },
     );
   });
+}
+
+async function withPdfTimeout<T>(promise: Promise<T>, milliseconds: number, message: string, signal?: AbortSignal): Promise<T> {
+  throwIfAborted(signal);
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      abortable(promise, signal),
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => reject(new Error(message)), milliseconds);
+      }),
+    ]);
+  } finally {
+    if (timeout) clearTimeout(timeout);
+  }
 }
 
 function titleFromFilename(filename: string): string {
@@ -377,12 +395,18 @@ export function textItemGeometry(
   return { corners, box: quadBox(corners, viewport) };
 }
 
-function getImageObject(page: PDFPageProxy, id: string): Promise<ImageObjectInfo | null> {
+function getPdfObject<T>(page: PDFPageProxy, id: string): Promise<T | null> {
   return new Promise((resolve) => {
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const finish = (value: T | null) => {
+      if (timeout) clearTimeout(timeout);
+      resolve(value);
+    };
     try {
-      page.objs.get(id, (image: ImageObjectInfo | null) => resolve(image ?? null), () => resolve(null));
+      timeout = setTimeout(() => finish(null), PDF_IMAGE_OBJECT_TIMEOUT_MS);
+      page.objs.get(id, (object: T | null) => finish(object ?? null), () => finish(null));
     } catch {
-      resolve(null);
+      finish(null);
     }
   });
 }
@@ -482,7 +506,7 @@ export async function inspectPageImages(
   void nativeLength;
   try {
     throwIfAborted(signal);
-    const operators = await abortable(page.getOperatorList(), signal);
+    const operators = await withPdfTimeout(page.getOperatorList(), PDF_OPERATION_TIMEOUT_MS, "PDF 页面指令读取超时", signal);
     throwIfAborted(signal);
     const viewport = page.getViewport({ scale: 1 });
     const rawViewport = page.getViewport({ scale: 1, rotation: 0 });
@@ -504,7 +528,7 @@ export async function inspectPageImages(
           const id = String(args[0]);
           let pending = objectCache.get(id);
           if (!pending) {
-            pending = getImageObject(page, id);
+            pending = getPdfObject<ImageObjectInfo>(page, id);
             objectCache.set(id, pending);
           }
           image = await pending;
@@ -688,13 +712,7 @@ export async function extractEmbeddedPageImages(
       if (boxArea(box) <= 0) continue;
       let canvas = canvases.get(id);
       if (!canvas) {
-        const image = await new Promise<PdfImageObject | null>((resolve) => {
-          try {
-            page.objs.get(id, resolve, () => resolve(null));
-          } catch {
-            resolve(null);
-          }
-        });
+        const image = await getPdfObject<PdfImageObject>(page, id);
         canvas = image ? embeddedImageCanvas(image) ?? undefined : undefined;
         if (canvas) {
           canvases.set(id, canvas);
@@ -726,7 +744,7 @@ export async function profilePdfPage(
   pageNumber: number,
   signal?: AbortSignal,
 ): Promise<{ textPage: PdfTextPage; profile: PdfPageProfile; language: string | null }> {
-  const content = await abortable(page.getTextContent(), signal);
+  const content = await withPdfTimeout(page.getTextContent(), PDF_OPERATION_TIMEOUT_MS, "PDF 文字提取超时", signal);
   const textPage = await extractPageLines(page, pageNumber, signal, content);
   throwIfAborted(signal);
   const text = textPage.lines.map((line) => line.text).join("\n");
@@ -856,6 +874,7 @@ export async function analyzePdf(
     let metadataTitle = "";
     let metadataAuthor = "";
     const pageProfiles: PdfPageProfile[] = [];
+    const sampledTextPages: PdfTextPage[] = [];
 
     onProgress?.("正在读取文档元数据");
     try {
@@ -884,6 +903,7 @@ export async function analyzePdf(
         try {
           const { textPage, profile, language } = await profilePdfPage(page, pageNumber, signal);
           pageProfiles[pageNumber - 1] = profile;
+          sampledTextPages.push(textPage);
           const text = textPage.lines.map((line) => line.text).join("\n");
           if (combinedText.length < MAX_ANALYSIS_TEXT) {
             combinedText += `${combinedText ? "\n" : ""}${text}`.slice(0, MAX_ANALYSIS_TEXT - combinedText.length);
@@ -947,6 +967,7 @@ export async function analyzePdf(
       hasTrailingInfoPage,
       hasIllustrations,
       recommendedOcrDpi,
+      estimatedBodyFontSize: bodyFontSize(sampledTextPages),
       pageProfiles,
       outline,
       coverBlob,
@@ -1000,7 +1021,7 @@ export async function extractPageLines(
   signal?: AbortSignal,
   existingContent?: TextContent,
 ): Promise<PdfTextPage> {
-  const content = existingContent ?? await abortable(page.getTextContent(), signal);
+  const content = existingContent ?? await withPdfTimeout(page.getTextContent(), PDF_OPERATION_TIMEOUT_MS, "PDF 文字提取超时", signal);
   const viewport = page.getViewport({ scale: 1 });
   const textViewport = page.getViewport({ scale: 1, rotation: 0 });
   const items: NativeTextItem[] = content.items.flatMap((item) => {

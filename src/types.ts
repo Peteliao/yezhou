@@ -57,6 +57,7 @@ export interface PdfAnalysis {
   hasTrailingInfoPage: boolean;
   hasIllustrations: boolean;
   recommendedOcrDpi: number;
+  estimatedBodyFontSize: number;
   pageProfiles: PdfPageProfile[];
   outline: PdfOutlineEntry[];
   coverBlob: Blob | null;

@@ -72,6 +72,7 @@ const TEXT_LABELS = new Set([
 const FIGURE_LABELS = new Set(["image", "chart"]);
 const COMPLEX_LABELS = new Set(["table", "formula"]);
 const LAYOUT_INFERENCE_TIMEOUT_MS = 60_000;
+const LAYOUT_INITIALIZATION_TIMEOUT_MS = 45_000;
 const WARM_LAYOUT_TTL_MS = 5 * 60_000;
 let warmedLayoutDetector: { backend: BackendPreference; detector: DocLayoutDetector; expiresAt: number } | null = null;
 
@@ -451,30 +452,73 @@ async function initializeLayoutDetector(
     });
   }, signal);
   throwIfAborted(signal);
-  return createDocLayout({
+  const initializationController = new AbortController();
+  const abortInitialization = () => initializationController.abort();
+  signal?.addEventListener("abort", abortInitialization, { once: true });
+  if (signal?.aborted) initializationController.abort();
+  const startedAt = performance.now();
+  let latestMessage = "正在启动版面分析引擎";
+  let initializationTimeout: ReturnType<typeof setTimeout> | undefined;
+  let settled = false;
+  const reportProgress = (message = latestMessage) => {
+    latestMessage = message;
+    const elapsed = performance.now() - startedAt;
+    const detail = elapsed >= 3_000 ? ` · 已等待 ${Math.floor(elapsed / 1_000)} 秒` : "";
+    onProgress({
+      stage: "processing",
+      percent: 8 + Math.min(0.95, elapsed / LAYOUT_INITIALIZATION_TIMEOUT_MS) * 4,
+      currentPage: 0,
+      totalPages,
+      message: `${message}${detail}`,
+    });
+  };
+  const heartbeat = setInterval(() => reportProgress(), 1_000);
+  const pending = Promise.resolve().then(() => createDocLayout({
     model,
     backend,
     precision: "fp16",
     allowFallback: true,
     cache: true,
-    signal,
+    signal: initializationController.signal,
     ort: { wasm: { paths: new URL("ort/", document.baseURI).href } },
     onProgress: (event) => {
-      throwIfAborted(signal);
+      throwIfAborted(initializationController.signal);
       const message = progressMessage(event);
-      if (!message) return;
-      const modelPercent = event.phase === "model" && event.status === "progress" && event.totalBytes
-        ? clamp((event.loadedBytes ?? 0) / event.totalBytes)
-        : 0;
-      onProgress({
-        stage: "processing",
-        percent: 2 + modelPercent * 6,
-        currentPage: 0,
-        totalPages,
-        message,
-      });
+      if (message) reportProgress(message);
     },
-  });
+  }));
+  void pending.then((detector) => {
+    if (settled) void disposeLayoutDetector(detector);
+  }, () => undefined);
+  try {
+    const detector = await Promise.race([
+      pending,
+      new Promise<never>((_, reject) => {
+        initializationTimeout = setTimeout(() => {
+          reject(new Error("版面分析引擎启动超时"));
+          initializationController.abort();
+        }, LAYOUT_INITIALIZATION_TIMEOUT_MS);
+      }),
+    ]);
+    settled = true;
+    onProgress({
+      stage: "processing",
+      percent: 12,
+      currentPage: 0,
+      totalPages,
+      message: "版面分析引擎已就绪",
+    });
+    return detector;
+  } catch (error) {
+    settled = true;
+    initializationController.abort();
+    throw error;
+  } finally {
+    settled = true;
+    clearInterval(heartbeat);
+    if (initializationTimeout) clearTimeout(initializationTimeout);
+    signal?.removeEventListener("abort", abortInitialization);
+  }
 }
 
 export async function detectLayoutPage(
@@ -553,7 +597,7 @@ export async function extractLayoutAwareTextPages(
       if (isAbortError(error) || !("gpu" in navigator)) throw error;
       onProgress({
         stage: "processing",
-        percent: 8,
+        percent: 12,
         currentPage: 0,
         totalPages: doc.numPages,
         message: "WebGPU 版面分析启动失败，正在切换 WASM",

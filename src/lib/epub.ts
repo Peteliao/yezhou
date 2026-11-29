@@ -16,7 +16,6 @@ import {
   bodyFontSize,
   createPdfTask,
   extractEmbeddedPageImages,
-  extractPageLines,
   extractTextPages,
   horizontalizeVerticalPage,
   isChapterHeading,
@@ -776,32 +775,19 @@ async function addHybridBook(
   let coverImage: BookResult["coverImage"] = null;
   const metrics: ConversionMetrics = { ...EMPTY_METRICS };
   const ocrRuns: Array<{ confidence: number; elapsedMs: number }> = [];
-  const preparedPages: Array<Awaited<ReturnType<typeof profilePdfPage>>> = [];
   const figureAssets = new Map<string, FigureAsset>();
   const figureManifest = new Set<string>();
-
-  onProgress({ stage: "preparing", percent: 2, currentPage: 0, totalPages, message: "正在逐页分析文字与插图" });
-  for (let pageNumber = 1; pageNumber <= totalPages; pageNumber += 1) {
-    throwIfAborted(signal);
-    const page = await doc.getPage(pageNumber);
-    try {
-      const profile = analysis.pageProfiles[pageNumber - 1];
-      preparedPages.push(profile
-        ? { textPage: await extractPageLines(page, pageNumber, signal), profile, language: null }
-        : await profilePdfPage(page, pageNumber, signal));
-    } finally {
-      page.cleanup();
-    }
-    onProgress({ stage: "processing", percent: 3 + pageNumber / totalPages * 10, currentPage: pageNumber, totalPages, message: `正在分析页面 · 第 ${pageNumber} / ${totalPages} 页` });
-  }
-  const globalBodySize = bodyFontSize(preparedPages.map((entry) => entry.textPage));
-  const outlinedPages = applyOutlineHeadings(preparedPages.map((entry) => entry.textPage), analysis.outline);
-  for (const [index, textPage] of outlinedPages.entries()) preparedPages[index].textPage = textPage;
+  const globalBodySize = analysis.estimatedBodyFontSize;
+  let layoutProgressFloor = 13;
+  const reportLayoutProgress = (progress: ConversionProgress) => onProgress({
+    ...progress,
+    percent: Math.max(layoutProgressFloor, progress.percent),
+  });
 
   const ensureLayout = async () => {
     if (detector || layoutFailed || !settings.layoutAnalysis) return detector;
     try {
-      detector = await createLayoutDetector(onProgress, totalPages, signal);
+      detector = await createLayoutDetector(reportLayoutProgress, totalPages, signal);
       return detector;
     } catch (error) {
       throwIfAborted(signal);
@@ -810,13 +796,13 @@ async function addHybridBook(
         layoutFallbackAttempted = true;
         onProgress({
           stage: "preparing",
-          percent: 8,
+          percent: 12,
           currentPage: 0,
           totalPages,
           message: "WebGPU 版面分析启动失败，正在切换 WASM",
         });
         try {
-          detector = await createLayoutDetector(onProgress, totalPages, signal, "wasm");
+          detector = await createLayoutDetector(reportLayoutProgress, totalPages, signal, "wasm");
           return detector;
         } catch (fallbackError) {
           throwIfAborted(signal);
@@ -1057,17 +1043,18 @@ async function addHybridBook(
       let exportCanvas: HTMLCanvasElement | null = null;
       let embeddedImages: EmbeddedPageImage[] = [];
       try {
-        page = await doc.getPage(pageNumber);
-        const pdfPage = page;
+        layoutProgressFloor = 13 + (pageNumber - 1) / totalPages * 70;
         onProgress({
           stage: "processing",
-          percent: 15 + (pageNumber / totalPages) * 70,
+          percent: 13 + (pageNumber - 1) / totalPages * 70,
           currentPage: pageNumber,
           totalPages,
           message: `正在分析页面 · 第 ${pageNumber} / ${totalPages} 页`,
         });
-        const profiled = preparedPages[pageNumber - 1];
-        let textPage = profiled.textPage;
+        page = await doc.getPage(pageNumber);
+        const pdfPage = page;
+        const profiled = await profilePdfPage(pdfPage, pageNumber, signal);
+        let textPage = applyOutlineHeadings([profiled.textPage], analysis.outline)[0];
         const profile = profiled.profile;
         const needsOcr = settings.ocr && pageNeedsOcr(profile.route, profile.nativeLength, profile.nativeQuality);
         const ocrDpi = needsOcr
@@ -1134,7 +1121,7 @@ async function addHybridBook(
               });
               await disposeLayoutDetector(layoutDetector);
               detector = null;
-              detector = await createLayoutDetector(onProgress, totalPages, signal, "wasm");
+              detector = await createLayoutDetector(reportLayoutProgress, totalPages, signal, "wasm");
               layoutPage = await detectLayoutPage(detector, pdfPage, pageNumber, layoutCanvas, signal, textPage);
             }
             textPage = layoutPage.textPage;
@@ -1420,6 +1407,13 @@ async function addHybridBook(
         pageEntries.push({ title: `第 ${pageNumber} 页`, page: pageNumber, file: pageFile });
         hasReflow = true;
       } finally {
+        onProgress({
+          stage: "processing",
+          percent: 13 + pageNumber / totalPages * 70,
+          currentPage: pageNumber,
+          totalPages,
+          message: `正在整理页面 · 第 ${pageNumber} / ${totalPages} 页`,
+        });
         for (const image of new Set(embeddedImages.map((entry) => entry.canvas))) {
           image.width = 1;
           image.height = 1;
