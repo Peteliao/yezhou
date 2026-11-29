@@ -1,17 +1,21 @@
 import JSZip from "jszip";
-import type { PDFDocumentProxy } from "pdfjs-dist";
+import type { PDFDocumentProxy, PDFPageProxy } from "pdfjs-dist";
 import type {
+  ConversionMetrics,
   ConversionProgress,
   ConversionResult,
   ConversionSettings,
   EbookFormat,
   PdfAnalysis,
+  PdfPageProfile,
   TocEntry,
 } from "../types";
 import {
   abortable,
+  applyOutlineHeadings,
   bodyFontSize,
   createPdfTask,
+  extractEmbeddedPageImages,
   extractPageLines,
   extractTextPages,
   horizontalizeVerticalPage,
@@ -19,8 +23,10 @@ import {
   linesToParagraphs,
   meaningfulLength,
   pageHasVerticalText,
+  profilePdfPage,
   renderPdfPageCanvas,
   throwIfAborted,
+  type EmbeddedPageImage,
   type PdfLine,
   type PdfTextPage,
 } from "./pdf";
@@ -35,9 +41,10 @@ import {
   type LayoutPlan,
   type LayoutRegion,
 } from "./layout";
-import type { PageOcrEngine } from "./ocr";
+import type { OcrRunMetrics, PageOcrEngine } from "./ocr";
+import { chooseOcrDpi, orderLinesGeometrically, pageNeedsOcr, textQuality, textSimilarity, withLineGaps } from "./algorithms";
 import { convertedLanguage, createScriptConverter, type ScriptConverter } from "./script";
-import { EBOOK_FORMATS, convertEpubToFormat } from "./ebook-formats";
+import { EBOOK_FORMATS, buildChapterPackageEntries, convertEpubToFormat } from "./ebook-formats";
 
 type OcrModule = typeof import("./ocr");
 
@@ -53,6 +60,7 @@ interface BookResult {
   manifest: string;
   spine: string;
   warnings: string[];
+  metrics: ConversionMetrics;
   mode: "reflow" | "image" | "mixed";
   pageCount: number;
   coverImage?: { file: string; blob: Blob } | null;
@@ -62,6 +70,8 @@ interface FigureAsset {
   file: string;
   blob: Blob;
   caption: string;
+  hash: string;
+  mime: "image/png" | "image/jpeg" | "image/webp";
 }
 
 const XML_DECLARATION = '<?xml version="1.0" encoding="utf-8"?>';
@@ -69,6 +79,19 @@ const EPUB_NS = "http://www.idpf.org/2007/ops";
 const XHTML_NS = "http://www.w3.org/1999/xhtml";
 const OCR_INFERENCE_TIMEOUT_MS = 60_000;
 const OCR_INITIALIZATION_TIMEOUT_MS = 60_000;
+const EMPTY_METRICS: ConversionMetrics = {
+  ocrPages: 0,
+  ocrRegions: 0,
+  retriedPages: 0,
+  averageOcrConfidence: 0,
+  averageOcrMs: 0,
+  layoutFallbackPages: 0,
+  ocrFallbackPages: 0,
+};
+const OCR_TEXT_LABELS = new Set([
+  "abstract", "algorithm", "aside_text", "content", "doc_title", "footnote",
+  "paragraph_title", "reference", "reference_content", "table", "formula", "text", "vision_footnote", "figure_title",
+]);
 
 function cleanXml(value: string): string {
   return value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, "");
@@ -95,6 +118,17 @@ function safeFilename(title: string, extension = EBOOK_FORMATS.epub.extension): 
 
 function chapterTitle(start: number, end: number): string {
   return start === end ? `第 ${start} 页` : `第 ${start}–${end} 页`;
+}
+
+function mergeTocWithOutline(entries: TocEntry[], outline: PdfAnalysis["outline"]): TocEntry[] {
+  if (outline.length < 2 || !entries.length) return entries;
+  const merged: TocEntry[] = [];
+  for (const item of outline) {
+    const target = entries.find((entry) => entry.page >= item.page) ?? entries.at(-1);
+    if (!target) continue;
+    merged.push({ title: item.title, page: item.page, file: target.file, level: item.level });
+  }
+  return merged.length >= 2 ? merged : entries;
 }
 
 function splitTextIntoChapters(pages: PdfTextPage[]): Chapter[] {
@@ -164,9 +198,11 @@ function textLinesToHtml(lines: PdfLine[], bodySize: number): string {
   };
   for (const line of lines) {
     if (!line.text.trim()) continue;
-    if (isChapterHeading(line, bodySize)) {
+    const heading = line.headingLevel !== undefined ? line.headingLevel > 0 : isChapterHeading(line, bodySize);
+    if (heading) {
       flush();
-      output.push(`<h2>${escapeXml(line.text.trim())}</h2>`);
+      const level = Math.min(4, Math.max(2, (line.headingLevel ?? 1) + 1));
+      output.push(`<h${level}>${escapeXml(line.text.trim())}</h${level}>`);
     } else {
       paragraphLines.push(line);
     }
@@ -186,10 +222,15 @@ function reflowPageXhtml(
   let figureIndex = 0;
   const content = blocks.map((block) => {
     if (block.kind === "text") return textLinesToHtml(block.lines, bodySize);
+    if (block.kind === "caption") return `<p class="figure-caption">${escapeXml(block.text)}</p>`;
     const figure = figures[figureIndex++];
-    if (!figure) return "";
-    const caption = figure.caption ? `<figcaption>${escapeXml(figure.caption)}</figcaption>` : "";
-    return `<figure><img src="../${figure.file}" alt="第 ${pageNumber} 页插图" />${caption}</figure>`;
+    if (!figure) return block.kind === "complex" ? textLinesToHtml(block.lines, bodySize) : "";
+    const caption = block.kind === "figure" && figure.caption ? `<figcaption>${escapeXml(figure.caption)}</figcaption>` : "";
+    const alt = block.kind === "complex" ? `第 ${pageNumber} 页表格或公式` : `第 ${pageNumber} 页插图`;
+    const searchable = block.kind === "complex" && block.lines.length
+      ? `<div class="ocr-text">${block.lines.map((line) => `<p>${escapeXml(line.text)}</p>`).join("")}</div>`
+      : "";
+    return `<figure><img src="../${figure.file}" alt="${escapeXml(alt)}" />${caption}</figure>${searchable}`;
   }).join("\n");
   return `${XML_DECLARATION}
 <html xmlns="${XHTML_NS}" xmlns:epub="${EPUB_NS}" xml:lang="${escapeXml(language)}">
@@ -200,12 +241,15 @@ function reflowPageXhtml(
 </html>`;
 }
 
-function imagePageXhtml(title: string, pageNumber: number, width: number, height: number, lines: PdfLine[], language: string, vertical = false): string {
+function imagePageXhtml(title: string, pageNumber: number, width: number, height: number, lines: PdfLine[], language: string, vertical = false, figures: FigureAsset[] = []): string {
   const paragraphs = lines
     .map((line) => line.text.trim())
     .filter(Boolean)
     .map((line) => `<p>${escapeXml(line)}</p>`)
     .join("\n");
+  const gallery = figures.length
+    ? `<section class="illustrations">${figures.map((figure, index) => `<figure><img src="../${figure.file}" alt="${escapeXml(figure.caption || `第 ${pageNumber} 页插图 ${index + 1}`)}" />${figure.caption ? `<figcaption>${escapeXml(figure.caption)}</figcaption>` : ""}</figure>`).join("")}</section>`
+    : "";
   return `${XML_DECLARATION}
 <html xmlns="${XHTML_NS}" xmlns:epub="${EPUB_NS}" xml:lang="${escapeXml(language)}">
 <head>
@@ -219,6 +263,7 @@ function imagePageXhtml(title: string, pageNumber: number, width: number, height
     <img src="../images/page-${String(pageNumber).padStart(4, "0")}.jpg" alt="第 ${pageNumber} 页" />
     ${paragraphs ? `<div class="ocr-text${vertical ? " vertical-text" : ""}">${paragraphs}</div>` : ""}
   </div>
+  ${gallery}
 </body>
 </html>`;
 }
@@ -245,15 +290,39 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #fff;
 
 const FIGURE_CSS = `figure { margin: 1.3em auto; text-align: center; break-inside: avoid; }
 figure img { display: block; max-width: 100%; max-height: 78vh; margin: 0 auto; }
-figcaption { margin-top: .5em; color: #65705f; font-size: .86em; line-height: 1.5; text-indent: 0; }`;
+figcaption { margin-top: .5em; color: #65705f; font-size: .86em; line-height: 1.5; text-indent: 0; }
+.figure-caption { text-indent: 0; color: #65705f; font-size: .86em; }`;
 
 const BOOK_CSS = `${TEXT_CSS}\n${IMAGE_CSS}\n${FIGURE_CSS}`;
 
+interface NavigationNode {
+  entry: TocEntry;
+  children: NavigationNode[];
+}
+
+function navigationTree(entries: TocEntry[]): NavigationNode[] {
+  const baseLevel = Math.min(...entries.map((entry) => entry.level ?? 1));
+  const roots: NavigationNode[] = [];
+  const stack: Array<{ level: number; children: NavigationNode[] }> = [{ level: baseLevel - 1, children: roots }];
+  for (const entry of entries) {
+    const level = Math.max(baseLevel, entry.level ?? baseLevel);
+    while (stack.length > 1 && stack[stack.length - 1].level >= level) stack.pop();
+    const node: NavigationNode = { entry, children: [] };
+    stack[stack.length - 1].children.push(node);
+    stack.push({ level, children: node.children });
+  }
+  return roots;
+}
+
+function navigationItems(nodes: NavigationNode[]): string {
+  return nodes.map((node) =>
+    `<li><a href="${escapeXml(node.entry.file)}">${escapeXml(node.entry.title)}</a>${node.children.length ? `<ol>${navigationItems(node.children)}</ol>` : ""}</li>`,
+  ).join("\n");
+}
+
 function navigationXhtml(entries: TocEntry[], includeCover: boolean, language: string): string {
   const coverItem = includeCover ? '<li><a href="cover.xhtml">封面</a></li>' : "";
-  const items = entries
-    .map((entry) => `<li><a href="${escapeXml(entry.file)}">${escapeXml(entry.title)}</a></li>`)
-    .join("\n");
+  const items = navigationItems(navigationTree(entries));
   return `${XML_DECLARATION}
 <html xmlns="${XHTML_NS}" xmlns:epub="${EPUB_NS}" xml:lang="${escapeXml(language)}">
 <head><meta charset="utf-8" /><title>目录</title><link rel="stylesheet" type="text/css" href="styles/book.css" /></head>
@@ -265,12 +334,17 @@ function navigationXhtml(entries: TocEntry[], includeCover: boolean, language: s
 }
 
 function ncxDocument(identifier: string, title: string, entries: TocEntry[]): string {
-  const points = entries
-    .map((entry, index) => `<navPoint id="navpoint-${index + 1}" playOrder="${index + 1}"><navLabel><text>${escapeXml(entry.title)}</text></navLabel><content src="${escapeXml(entry.file)}" /></navPoint>`)
-    .join("\n");
+  let playOrder = 0;
+  const render = (nodes: NavigationNode[]): string => nodes.map((node) => {
+    playOrder += 1;
+    const order = playOrder;
+    return `<navPoint id="navpoint-${order}" playOrder="${order}"><navLabel><text>${escapeXml(node.entry.title)}</text></navLabel><content src="${escapeXml(node.entry.file)}" />${node.children.length ? `<navMap>${render(node.children)}</navMap>` : ""}</navPoint>`;
+  }).join("\n");
+  const points = render(navigationTree(entries));
+  const depth = Math.max(1, ...entries.map((entry) => (entry.level ?? 1) - Math.min(...entries.map((item) => item.level ?? 1)) + 1));
   return `${XML_DECLARATION}
 <ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
-  <head><meta name="dtb:uid" content="${escapeXml(identifier)}" /><meta name="dtb:depth" content="1" /><meta name="dtb:totalPageCount" content="0" /><meta name="dtb:maxPageNumber" content="0" /></head>
+<head><meta name="dtb:uid" content="${escapeXml(identifier)}" /><meta name="dtb:depth" content="${depth}" /><meta name="dtb:totalPageCount" content="0" /><meta name="dtb:maxPageNumber" content="0" /></head>
   <docTitle><text>${escapeXml(title)}</text></docTitle>
   <navMap>${points}</navMap>
 </ncx>`;
@@ -375,8 +449,11 @@ async function addTextBook(
     };
   });
   const bodySize = bodyFontSize(pages);
-  const chapters = splitTextIntoChapters(pages);
-  const entries = chapters.map((chapter) => ({ title: chapter.title, page: chapter.pageNumber, file: chapter.file }));
+  const chapters = splitTextIntoChapters(applyOutlineHeadings(pages, analysis.outline));
+  const entries = mergeTocWithOutline(
+    chapters.map((chapter) => ({ title: chapter.title, page: chapter.pageNumber, file: chapter.file })),
+    analysis.outline,
+  );
 
   for (const [index, chapter] of chapters.entries()) {
     throwIfAborted(signal);
@@ -384,9 +461,8 @@ async function addTextBook(
     onProgress({ stage: "processing", percent: 68 + ((index + 1) / chapters.length) * 17, currentPage: chapter.pageNumber, totalPages: pages.length, message: "正在生成 EPUB 章节" });
   }
 
-  const manifest = entries.map((_, index) => `<item id="chapter-${index + 1}" href="text/chapter-${String(index + 1).padStart(4, "0")}.xhtml" media-type="application/xhtml+xml" />`).join("\n");
-  const spine = entries.map((_, index) => `<itemref idref="chapter-${index + 1}" />`).join("\n");
-  return { entries, manifest, spine, warnings, mode: "reflow", pageCount: pages.length };
+  const { manifest, spine } = buildChapterPackageEntries(chapters);
+  return { entries, manifest, spine, warnings, metrics: EMPTY_METRICS, mode: "reflow", pageCount: pages.length };
 }
 
 function canvasToBlob(canvas: HTMLCanvasElement, type: string, quality?: number): Promise<Blob> {
@@ -399,43 +475,259 @@ function canvasToBlob(canvas: HTMLCanvasElement, type: string, quality?: number)
   });
 }
 
+function intersectionArea(
+  left: { x: number; y: number; width: number; height: number },
+  right: { x: number; y: number; width: number; height: number },
+): number {
+  const width = Math.max(0, Math.min(left.x + left.width, right.x + right.width) - Math.max(left.x, right.x));
+  const height = Math.max(0, Math.min(left.y + left.height, right.y + right.height) - Math.max(left.y, right.y));
+  return width * height;
+}
+
+function sampleCanvasPixels(canvas: HTMLCanvasElement, maxSize = 96): Uint8ClampedArray | null {
+  if (!canvas.width || !canvas.height) return null;
+  const scale = Math.min(1, maxSize / Math.max(canvas.width, canvas.height));
+  const sample = document.createElement("canvas");
+  sample.width = Math.max(1, Math.round(canvas.width * scale));
+  sample.height = Math.max(1, Math.round(canvas.height * scale));
+  const context = sample.getContext("2d", { willReadFrequently: true });
+  if (!context) return null;
+  context.drawImage(canvas, 0, 0, sample.width, sample.height);
+  const pixels = context.getImageData(0, 0, sample.width, sample.height).data;
+  sample.width = 1;
+  sample.height = 1;
+  return pixels;
+}
+
+function canvasHash(canvas: HTMLCanvasElement): string {
+  const data = sampleCanvasPixels(canvas, 64);
+  if (!data) return `${canvas.width}x${canvas.height}`;
+  let hash = 2166136261;
+  for (let offset = 0; offset < data.length; offset += 4) {
+    hash ^= data[offset];
+    hash = Math.imul(hash, 16777619);
+    hash ^= data[offset + 1];
+    hash = Math.imul(hash, 16777619);
+    hash ^= data[offset + 2];
+    hash = Math.imul(hash, 16777619);
+    hash ^= data[offset + 3];
+    hash = Math.imul(hash, 16777619);
+  }
+  return `${canvas.width}x${canvas.height}:${(hash >>> 0).toString(16)}`;
+}
+
+let webpEncodingSupported: boolean | null = null;
+
+function supportsWebpEncoding(): boolean {
+  if (webpEncodingSupported === null) {
+    const canvas = document.createElement("canvas");
+    canvas.width = 1;
+    canvas.height = 1;
+    webpEncodingSupported = canvas.toDataURL("image/webp").startsWith("data:image/webp");
+  }
+  return webpEncodingSupported;
+}
+
+function chooseImageFormat(canvas: HTMLCanvasElement): { mime: FigureAsset["mime"]; extension: string } {
+  const data = sampleCanvasPixels(canvas);
+  if (!data) return { mime: "image/png", extension: "png" };
+  const colors = new Set<number>();
+  for (let offset = 0; offset < data.length; offset += 4) {
+    if (data[offset + 3] < 250) return { mime: "image/png", extension: "png" };
+    colors.add(((data[offset] >> 4) << 8) | ((data[offset + 1] >> 4) << 4) | (data[offset + 2] >> 4));
+    if (colors.size > 96) return supportsWebpEncoding()
+      ? { mime: "image/webp", extension: "webp" }
+      : { mime: "image/jpeg", extension: "jpg" };
+  }
+  return { mime: "image/png", extension: "png" };
+}
+
+function findEmbeddedFigure(images: EmbeddedPageImage[], region: LayoutRegion): EmbeddedPageImage | undefined {
+  const target = { x: region.x, y: region.y, width: region.width, height: region.height };
+  const targetArea = target.width * target.height;
+  let best: { image: EmbeddedPageImage; score: number } | null = null;
+  for (const image of images) {
+    const imageArea = image.box.width * image.box.height;
+    const overlap = intersectionArea(target, image.box);
+    const union = targetArea + imageArea - overlap;
+    const iou = union > 0 ? overlap / union : 0;
+    const contained = imageArea > 0 && overlap / imageArea >= 0.8 && imageArea <= targetArea * 2.5;
+    const score = Math.max(iou, contained ? 0.8 : 0);
+    if (score >= 0.45 && (!best || score > best.score)) best = { image, score };
+  }
+  return best?.image;
+}
+
+function isAxisAlignedPlacement(image: EmbeddedPageImage): boolean {
+  const [a, b, c, d] = image.placement.matrix;
+  return Math.abs(b) < 0.000001 && Math.abs(c) < 0.000001 && a > 0 && d < 0;
+}
+
+function rectifyEmbeddedImage(image: EmbeddedPageImage): HTMLCanvasElement {
+  if (isAxisAlignedPlacement(image)) return image.canvas;
+  const [a, b, c, d, e, f] = image.placement.matrix;
+  const width = image.canvas.width;
+  const height = image.canvas.height;
+  const points: Array<[number, number]> = [[e, f], [a + e, b + f], [a + c + e, b + d + f], [c + e, d + f]];
+  const left = Math.min(...points.map((point) => point[0]));
+  const top = Math.min(...points.map((point) => point[1]));
+  const right = Math.max(...points.map((point) => point[0]));
+  const bottom = Math.max(...points.map((point) => point[1]));
+  const scale = Math.max(width / Math.max(0.000001, Math.hypot(a, b)), height / Math.max(0.000001, Math.hypot(c, d)));
+  const rectified = document.createElement("canvas");
+  rectified.width = Math.max(1, Math.ceil((right - left) * scale));
+  rectified.height = Math.max(1, Math.ceil((bottom - top) * scale));
+  const context = rectified.getContext("2d");
+  if (!context) throw new Error("浏览器无法校正旋转插图");
+  context.setTransform(
+    a / width * scale,
+    b / width * scale,
+    -c / width * scale,
+    -d / width * scale,
+    (e + c - left) * scale,
+    (f + d - top) * scale,
+  );
+  context.drawImage(image.canvas, 0, 0);
+  return rectified;
+}
+
+function findFullPageEmbeddedImage(images: EmbeddedPageImage[]): HTMLCanvasElement | undefined {
+  const image = images.find((entry) =>
+    entry.box.x <= 0.02
+    && entry.box.y <= 0.02
+    && entry.box.width >= 0.96
+    && entry.box.height >= 0.96
+    && isAxisAlignedPlacement(entry),
+  );
+  return image?.canvas;
+}
+
 async function cropFigure(
   canvas: HTMLCanvasElement,
   region: LayoutRegion,
   pageNumber: number,
   index: number,
   caption: string,
+  original?: EmbeddedPageImage,
 ): Promise<FigureAsset> {
-  const padding = 0.012;
+  const source = original ? rectifyEmbeddedImage(original) : canvas;
+  let output = source;
+  let temporary: HTMLCanvasElement | null = original && source !== original.canvas ? source : null;
+  if (!original) {
+    const padding = 0.012;
+    const left = Math.max(0, region.x - padding);
+    const right = Math.min(1, region.x + region.width + padding);
+    const top = Math.max(0, 1 - region.y - region.height - padding);
+    const bottom = Math.min(1, 1 - region.y + padding);
+    const sx = Math.floor(left * canvas.width);
+    const sy = Math.floor(top * canvas.height);
+    const sw = Math.max(1, Math.ceil((right - left) * canvas.width));
+    const sh = Math.max(1, Math.ceil((bottom - top) * canvas.height));
+    temporary = document.createElement("canvas");
+    temporary.width = sw;
+    temporary.height = sh;
+    const context = temporary.getContext("2d");
+    if (!context) throw new Error("浏览器无法创建插图画布");
+    context.drawImage(canvas, sx, sy, sw, sh, 0, 0, sw, sh);
+    output = temporary;
+  }
+  try {
+    const { mime, extension } = chooseImageFormat(output);
+    return {
+      file: `images/page-${String(pageNumber).padStart(4, "0")}-figure-${String(index + 1).padStart(2, "0")}.${extension}`,
+      blob: await canvasToBlob(output, mime, mime === "image/png" ? undefined : 0.9),
+      caption,
+      hash: original?.hash ?? canvasHash(output),
+      mime,
+    };
+  } finally {
+    if (temporary) {
+      temporary.width = 1;
+      temporary.height = 1;
+    }
+  }
+}
+
+function cropCanvasRegion(canvas: HTMLCanvasElement, region: LayoutRegion): HTMLCanvasElement {
+  const padding = 0.006;
   const left = Math.max(0, region.x - padding);
   const right = Math.min(1, region.x + region.width + padding);
   const top = Math.max(0, 1 - region.y - region.height - padding);
   const bottom = Math.min(1, 1 - region.y + padding);
-  const sx = Math.floor(left * canvas.width);
-  const sy = Math.floor(top * canvas.height);
-  const sw = Math.max(1, Math.ceil((right - left) * canvas.width));
-  const sh = Math.max(1, Math.ceil((bottom - top) * canvas.height));
   const crop = document.createElement("canvas");
-  crop.width = sw;
-  crop.height = sh;
-  const context = crop.getContext("2d");
-  if (!context) throw new Error("浏览器无法创建插图画布");
-  context.drawImage(canvas, sx, sy, sw, sh, 0, 0, sw, sh);
-  try {
-    const blob = await canvasToBlob(crop, "image/png");
-    return {
-      file: `images/page-${String(pageNumber).padStart(4, "0")}-figure-${String(index + 1).padStart(2, "0")}.png`,
-      blob,
-      caption,
-    };
-  } finally {
-    crop.width = 1;
-    crop.height = 1;
-  }
+  crop.width = Math.max(1, Math.round((right - left) * canvas.width));
+  crop.height = Math.max(1, Math.round((bottom - top) * canvas.height));
+  const context = crop.getContext("2d", { alpha: false });
+  if (!context) throw new Error("浏览器无法创建识别区域画布");
+  context.fillStyle = "#ffffff";
+  context.fillRect(0, 0, crop.width, crop.height);
+  context.drawImage(
+    canvas,
+    Math.floor(left * canvas.width),
+    Math.floor(top * canvas.height),
+    crop.width,
+    crop.height,
+    0,
+    0,
+    crop.width,
+    crop.height,
+  );
+  return crop;
+}
+
+function offsetOcrLines(lines: PdfLine[], region: LayoutRegion, pageWidth: number, pageHeight: number): PdfLine[] {
+  const offsetX = region.x * pageWidth;
+  const offsetY = (1 - region.y - region.height) * pageHeight;
+  return lines.map((line) => ({
+    ...line,
+    x: line.x + offsetX,
+    y: line.y + offsetY,
+    box: line.box ? {
+      x: region.x + line.box.x * region.width,
+      y: region.y + line.box.y * region.height,
+      width: line.box.width * region.width,
+      height: line.box.height * region.height,
+    } : undefined,
+  }));
+}
+
+function scaleCanvasForExport(canvas: HTMLCanvasElement, targetWidth: number, targetHeight: number): HTMLCanvasElement {
+  if (canvas.width <= targetWidth && canvas.height <= targetHeight) return canvas;
+  const scaled = document.createElement("canvas");
+  scaled.width = Math.max(1, targetWidth);
+  scaled.height = Math.max(1, targetHeight);
+  const context = scaled.getContext("2d", { alpha: false });
+  if (!context) throw new Error("浏览器无法创建导出画布");
+  context.fillStyle = "#ffffff";
+  context.fillRect(0, 0, scaled.width, scaled.height);
+  context.imageSmoothingEnabled = true;
+  context.imageSmoothingQuality = "high";
+  context.drawImage(canvas, 0, 0, scaled.width, scaled.height);
+  return scaled;
 }
 
 function isAbortError(error: unknown): boolean {
   return error instanceof DOMException && error.name === "AbortError";
+}
+
+function isMemoryError(error: unknown): boolean {
+  const message = error instanceof Error ? `${error.name} ${error.message}` : String(error);
+  return /out of memory|allocation failed|array buffer allocation|wasm memory|memory access out of bounds/i.test(message);
+}
+
+function deduplicateOcrLines(lines: PdfLine[]): PdfLine[] {
+  const result: PdfLine[] = [];
+  for (const line of lines) {
+    const duplicate = result.some((existing) => {
+      if (!existing.box || !line.box || textSimilarity(existing.text, line.text) < 0.72) return false;
+      const width = Math.max(0, Math.min(existing.box.x + existing.box.width, line.box.x + line.box.width) - Math.max(existing.box.x, line.box.x));
+      const height = Math.max(0, Math.min(existing.box.y + existing.box.height, line.box.y + line.box.height) - Math.max(existing.box.y, line.box.y));
+      const union = existing.box.width * existing.box.height + line.box.width * line.box.height - width * height;
+      return union > 0 && width * height / union > 0.45;
+    });
+    if (!duplicate) result.push(line);
+  }
+  return result;
 }
 
 async function withTimeout<T>(promise: Promise<T>, milliseconds: number, message: string): Promise<T> {
@@ -450,11 +742,6 @@ async function withTimeout<T>(promise: Promise<T>, milliseconds: number, message
   } finally {
     if (timeout) clearTimeout(timeout);
   }
-}
-
-async function mergePaddleLines(native: PdfLine[], ocr: PdfLine[]): Promise<PdfLine[]> {
-  const { mergeNativeAndOcrLines } = await import("./ocr");
-  return mergeNativeAndOcrLines(native, ocr);
 }
 
 async function addHybridBook(
@@ -476,16 +763,40 @@ async function addHybridBook(
   let detector: Awaited<ReturnType<typeof createLayoutDetector>> | null = null;
   let ocrModule: OcrModule | null = null;
   let ocrEngine: PageOcrEngine | null = null;
+  let ocrEngineModel: ConversionSettings["ocrModel"] | null = null;
   let layoutFailed = false;
   let layoutFallbackAttempted = false;
+  let layoutFailureCount = 0;
   let ocrFailed = false;
+  let ocrFailureCount = 0;
   let layoutWarningAdded = false;
   let ocrWarningAdded = false;
   let hasReflow = false;
   let hasImage = false;
   let coverImage: BookResult["coverImage"] = null;
+  const metrics: ConversionMetrics = { ...EMPTY_METRICS };
+  const ocrRuns: Array<{ confidence: number; elapsedMs: number }> = [];
+  const preparedPages: Array<Awaited<ReturnType<typeof profilePdfPage>>> = [];
+  const figureAssets = new Map<string, FigureAsset>();
+  const figureManifest = new Set<string>();
 
-  onProgress({ stage: "preparing", percent: 2, currentPage: 0, totalPages, message: "正在准备智能排版" });
+  onProgress({ stage: "preparing", percent: 2, currentPage: 0, totalPages, message: "正在逐页分析文字与插图" });
+  for (let pageNumber = 1; pageNumber <= totalPages; pageNumber += 1) {
+    throwIfAborted(signal);
+    const page = await doc.getPage(pageNumber);
+    try {
+      const profile = analysis.pageProfiles[pageNumber - 1];
+      preparedPages.push(profile
+        ? { textPage: await extractPageLines(page, pageNumber, signal), profile, language: null }
+        : await profilePdfPage(page, pageNumber, signal));
+    } finally {
+      page.cleanup();
+    }
+    onProgress({ stage: "processing", percent: 3 + pageNumber / totalPages * 10, currentPage: pageNumber, totalPages, message: `正在分析页面 · 第 ${pageNumber} / ${totalPages} 页` });
+  }
+  const globalBodySize = bodyFontSize(preparedPages.map((entry) => entry.textPage));
+  const outlinedPages = applyOutlineHeadings(preparedPages.map((entry) => entry.textPage), analysis.outline);
+  for (const [index, textPage] of outlinedPages.entries()) preparedPages[index].textPage = textPage;
 
   const ensureLayout = async () => {
     if (detector || layoutFailed || !settings.layoutAnalysis) return detector;
@@ -521,13 +832,21 @@ async function addHybridBook(
     }
   };
 
-  const ensureOcr = async () => {
-    if (ocrEngine || ocrFailed || !settings.ocr) return ocrEngine;
+  const ensureOcr = async (model: ConversionSettings["ocrModel"] = ocrEngineModel ?? settings.ocrModel) => {
+    if (ocrFailed) return null;
+    if (ocrEngine && ocrEngineModel === model) return ocrEngine;
+    if (!settings.ocr) return ocrEngine;
+    if (ocrEngine && ocrModule) {
+      await ocrModule.disposeOcrEngine(ocrEngine);
+      ocrEngine = null;
+      ocrEngineModel = null;
+    }
     try {
-      const module = ocrModule ?? await import("./ocr");
+      const module: OcrModule = ocrModule ?? await import("./ocr");
       ocrModule = module;
+      const modelSettings = { ...settings, ocrModel: model };
       ocrEngine = await abortable(withTimeout(
-        module.createPaddleOcrEngine(settings, (modelProgress) => {
+        module.createPaddleOcrEngine(modelSettings, (modelProgress) => {
           const message = modelProgress.cached
             ? "正在使用缓存的飞桨 OCR 模型"
             : modelProgress.totalBytes > 0
@@ -538,13 +857,14 @@ async function addHybridBook(
         OCR_INITIALIZATION_TIMEOUT_MS,
         "飞桨 OCR 初始化超时",
       ), signal);
+      ocrEngineModel = model;
       onProgress({ stage: "preparing", percent: 15, currentPage: 0, totalPages, message: "飞桨 OCR 引擎已就绪" });
       return ocrEngine;
     } catch (error) {
       throwIfAborted(signal);
       if (isAbortError(error)) throw error;
       try {
-        const module = ocrModule ?? await import("./ocr");
+        const module: OcrModule = ocrModule ?? await import("./ocr");
         ocrModule = module;
         ocrEngine = await abortable(withTimeout(
           module.createTesseractOcrEngine(settings, (message) => {
@@ -553,6 +873,7 @@ async function addHybridBook(
           OCR_INITIALIZATION_TIMEOUT_MS,
           "兼容 OCR 初始化超时",
         ), signal);
+        ocrEngineModel = model;
         if (!ocrWarningAdded) {
           warnings.push("飞桨 OCR 加载失败，已改用 Tesseract 兼容识别。");
           ocrWarningAdded = true;
@@ -571,32 +892,234 @@ async function addHybridBook(
     }
   };
 
+  const recognizeCanvas = async (
+    engine: PageOcrEngine,
+    canvas: HTMLCanvasElement,
+    pageWidth: number,
+    pageHeight: number,
+    pageNumber: number,
+  ): Promise<PdfLine[]> => {
+    const tileSize = 2560;
+    const overlap = 192;
+    if (Math.max(canvas.width, canvas.height) <= tileSize) {
+      return engine.recognize(canvas, pageWidth, pageHeight, signal, pageNumber);
+    }
+    const columns = Math.max(1, Math.ceil((canvas.width - overlap) / (tileSize - overlap)));
+    const rows = Math.max(1, Math.ceil((canvas.height - overlap) / (tileSize - overlap)));
+    const tileWidth = Math.ceil((canvas.width + overlap * (columns - 1)) / columns);
+    const tileHeight = Math.ceil((canvas.height + overlap * (rows - 1)) / rows);
+    const recognized: PdfLine[] = [];
+    for (let row = 0; row < rows; row += 1) {
+      for (let column = 0; column < columns; column += 1) {
+        throwIfAborted(signal);
+        const left = Math.min(canvas.width - tileWidth, column * (tileWidth - overlap));
+        const top = Math.min(canvas.height - tileHeight, row * (tileHeight - overlap));
+        const width = Math.min(tileWidth, canvas.width - left);
+        const height = Math.min(tileHeight, canvas.height - top);
+        const tile = document.createElement("canvas");
+        tile.width = width;
+        tile.height = height;
+        const context = tile.getContext("2d", { alpha: false });
+        if (!context) throw new Error("浏览器无法创建 OCR 分块画布");
+        context.fillStyle = "#fff";
+        context.fillRect(0, 0, width, height);
+        context.drawImage(canvas, left, top, width, height, 0, 0, width, height);
+        try {
+          const lines = await abortable(withTimeout(
+            engine.recognize(tile, pageWidth * width / canvas.width, pageHeight * height / canvas.height, signal, pageNumber),
+            OCR_INFERENCE_TIMEOUT_MS,
+            "OCR 分块识别超时",
+          ), signal);
+          const offsetX = pageWidth * left / canvas.width;
+          const offsetY = pageHeight * (canvas.height - top - height) / canvas.height;
+          recognized.push(...lines.map((line) => ({
+            ...line,
+            x: line.x + offsetX,
+            y: line.y + offsetY,
+            box: line.box ? {
+              x: line.box.x + left / canvas.width,
+              y: line.box.y + top / canvas.height,
+              width: line.box.width,
+              height: line.box.height,
+            } : undefined,
+          })));
+        } finally {
+          tile.width = 1;
+          tile.height = 1;
+        }
+      }
+    }
+    return recognized;
+  };
+
+  const recognizeWithEngine = async (
+    engine: PageOcrEngine,
+    canvas: HTMLCanvasElement,
+    textPage: PdfTextPage,
+    regions: LayoutRegion[],
+    profile: PdfPageProfile,
+    useRegions: boolean,
+    selectedRegions?: LayoutRegion[],
+  ): Promise<{ lines: PdfLine[]; metrics: OcrRunMetrics; lowConfidenceLines: PdfLine[] }> => {
+    const module: OcrModule = ocrModule ?? await import("./ocr");
+    ocrModule = module;
+    const startedAt = performance.now();
+    const overlapsRegion = (line: PdfLine, region: LayoutRegion) => {
+      if (!line.box) return false;
+      return line.box.x < region.x + region.width && line.box.x + line.box.width > region.x
+        && line.box.y < region.y + region.height && line.box.y + line.box.height > region.y;
+    };
+    const regionCandidates = useRegions
+      ? (selectedRegions ?? regions.filter((region) => OCR_TEXT_LABELS.has(region.label) && region.score >= 0.4))
+        .filter((region) => {
+          if (selectedRegions) return true;
+          const routed = profile.regions.filter((entry) => entry.box.x < region.x + region.width && entry.box.x + entry.box.width > region.x && entry.box.y < region.y + region.height && entry.box.y + entry.box.height > region.y);
+          if (routed.some((entry) => entry.route === "ocr")) return true;
+          const native = textPage.lines.filter((line) => overlapsRegion(line, region));
+          return native.length < 24 || native.some((line) => (line.confidence ?? textQuality(line.text, line.source)) < 0.68);
+        })
+        .sort((a, b) => a.readingOrder - b.readingOrder)
+      : [];
+    let ocrLines: PdfLine[] = [];
+    if (regionCandidates.length) {
+      for (const region of regionCandidates) {
+        throwIfAborted(signal);
+        let crop = cropCanvasRegion(canvas, region);
+        try {
+          let recognized: PdfLine[];
+          try {
+            recognized = await abortable(withTimeout(
+              recognizeCanvas(engine, crop, region.width * textPage.width, region.height * textPage.height, textPage.pageNumber),
+              OCR_INFERENCE_TIMEOUT_MS,
+              "OCR 区域识别超时",
+            ), signal);
+          } catch (error) {
+            throwIfAborted(signal);
+            if (isAbortError(error) || isMemoryError(error)) throw error;
+            const reduced = document.createElement("canvas");
+            reduced.width = Math.max(1, Math.round(crop.width * 0.75));
+            reduced.height = Math.max(1, Math.round(crop.height * 0.75));
+            const context = reduced.getContext("2d");
+            if (!context) throw error;
+            context.fillStyle = "#fff";
+            context.fillRect(0, 0, reduced.width, reduced.height);
+            context.drawImage(crop, 0, 0, reduced.width, reduced.height);
+            crop.width = 1;
+            crop.height = 1;
+            crop = reduced;
+            metrics.retriedPages += 1;
+            recognized = await abortable(withTimeout(
+              recognizeCanvas(engine, crop, region.width * textPage.width, region.height * textPage.height, textPage.pageNumber),
+              OCR_INFERENCE_TIMEOUT_MS,
+              "OCR 区域识别重试超时",
+            ), signal);
+          }
+          ocrLines.push(...offsetOcrLines(recognized, region, textPage.width, textPage.height));
+          metrics.ocrRegions += 1;
+        } finally {
+          crop.width = 1;
+          crop.height = 1;
+        }
+      }
+    } else if (!useRegions) {
+      ocrLines = await abortable(withTimeout(
+        recognizeCanvas(engine, canvas, textPage.width, textPage.height, textPage.pageNumber),
+        OCR_INFERENCE_TIMEOUT_MS,
+        "OCR 识别超时",
+      ), signal);
+    }
+    ocrLines = deduplicateOcrLines(withLineGaps(orderLinesGeometrically(ocrLines, textPage.width, textPage.height)));
+    const nativeLength = meaningfulLength(textPage.lines.map((line) => line.text).join("\n"));
+    const lines = nativeLength < 24
+      ? ocrLines
+      : module.mergeNativeAndOcrLines(textPage.lines, ocrLines, textPage.width, textPage.height);
+    const averageConfidence = ocrLines.length
+      ? ocrLines.reduce((total, line) => total + (line.confidence ?? 0), 0) / ocrLines.length
+      : 0;
+    return {
+      lines,
+      lowConfidenceLines: ocrLines.filter((line) => (line.confidence ?? 0) < 0.72 || textQuality(line.text, "ocr") < 0.7),
+      metrics: {
+        ...engine.lastMetrics,
+        totalMs: performance.now() - startedAt,
+        averageConfidence,
+        recognizedCount: ocrLines.length,
+      },
+    };
+  };
+
   try {
     for (let pageNumber = 1; pageNumber <= totalPages; pageNumber += 1) {
       throwIfAborted(signal);
-      const page = await doc.getPage(pageNumber);
-      let rendered: Awaited<ReturnType<typeof renderPdfPageCanvas>> | null = null;
-      let textPage: PdfTextPage;
+      let page: PDFPageProxy | null = null;
+      const canvases = new Set<HTMLCanvasElement>();
+      let ocrCanvas: HTMLCanvasElement | null = null;
+      let exportCanvas: HTMLCanvasElement | null = null;
+      let embeddedImages: EmbeddedPageImage[] = [];
       try {
+        page = await doc.getPage(pageNumber);
+        const pdfPage = page;
         onProgress({
           stage: "processing",
           percent: 15 + (pageNumber / totalPages) * 70,
           currentPage: pageNumber,
           totalPages,
-          message: `正在分析版面 · 第 ${pageNumber} / ${totalPages} 页`,
+          message: `正在分析页面 · 第 ${pageNumber} / ${totalPages} 页`,
         });
-        [rendered, textPage] = await Promise.all([
-          renderPdfPageCanvas(page, { dpi: settings.dpi }),
-          extractPageLines(page, pageNumber),
-        ]);
-        let regions: LayoutRegion[] = [];
+        const profiled = preparedPages[pageNumber - 1];
+        let textPage = profiled.textPage;
+        const profile = profiled.profile;
+        const needsOcr = settings.ocr && pageNeedsOcr(profile.route, profile.nativeLength, profile.nativeQuality);
+        const ocrDpi = needsOcr
+          ? chooseOcrDpi(profile.sourceDpi ?? analysis.recommendedOcrDpi, globalBodySize, 0)
+          : settings.dpi;
+        let regions: LayoutRegion[] = profile.regions.filter((region) => region.route === "ocr").map((region) => ({
+          label: "text",
+          readingOrder: region.id,
+          score: 1,
+          ...region.box,
+        }));
         let pageLayoutFailed = false;
-        const layoutDetector = await ensureLayout();
-        if (layoutDetector) {
+        const fullPageScan = profile.route === "ocr" && profile.imageAreaRatio >= 0.65;
+        if (fullPageScan || profile.figures.length || (settings.layoutAnalysis && profile.route !== "native")) {
+          try {
+            embeddedImages = await extractEmbeddedPageImages(pdfPage, signal);
+          } catch (error) {
+            throwIfAborted(signal);
+            if (!isAbortError(error)) embeddedImages = [];
+          }
+        }
+        const allowLayout = settings.layoutAnalysis && !(fullPageScan && settings.mode !== "reflow")
+          && (profile.route !== "native" || profile.figures.length > 0);
+        if (needsOcr) {
+          const rendered = await renderPdfPageCanvas(pdfPage, { dpi: ocrDpi });
+          ocrCanvas = rendered.canvas;
+          canvases.add(ocrCanvas);
+          if (fullPageScan) {
+            const module: OcrModule = ocrModule ?? await import("./ocr");
+            ocrModule = module;
+            const corrected = await module.deskewCanvas(ocrCanvas);
+            if (corrected !== ocrCanvas) {
+              ocrCanvas.width = 1;
+              ocrCanvas.height = 1;
+              canvases.delete(ocrCanvas);
+              ocrCanvas = corrected;
+              canvases.add(corrected);
+            }
+          }
+        }
+        let layoutCanvas = ocrCanvas;
+        if (allowLayout && !layoutCanvas) {
+          const rendered = await renderPdfPageCanvas(pdfPage, { targetWidth: 1000 });
+          layoutCanvas = rendered.canvas;
+          canvases.add(layoutCanvas);
+        }
+        const layoutDetector = allowLayout ? await ensureLayout() : null;
+        if (layoutDetector && layoutCanvas) {
           try {
             let layoutPage: Awaited<ReturnType<typeof detectLayoutPage>>;
             try {
-              layoutPage = await detectLayoutPage(layoutDetector, page, pageNumber, rendered.canvas, signal, textPage);
+              layoutPage = await detectLayoutPage(layoutDetector, pdfPage, pageNumber, layoutCanvas, signal, textPage);
             } catch (error) {
               throwIfAborted(signal);
               if (isAbortError(error)) throw error;
@@ -612,17 +1135,22 @@ async function addHybridBook(
               await disposeLayoutDetector(layoutDetector);
               detector = null;
               detector = await createLayoutDetector(onProgress, totalPages, signal, "wasm");
-              layoutPage = await detectLayoutPage(detector, page, pageNumber, rendered.canvas, signal, textPage);
+              layoutPage = await detectLayoutPage(detector, pdfPage, pageNumber, layoutCanvas, signal, textPage);
             }
             textPage = layoutPage.textPage;
             regions = layoutPage.regions;
+            layoutFailureCount = 0;
           } catch (error) {
             throwIfAborted(signal);
             if (isAbortError(error)) throw error;
             pageLayoutFailed = true;
-            layoutFailed = true;
-            await disposeLayoutDetector(detector);
-            detector = null;
+            metrics.layoutFallbackPages += 1;
+            layoutFailureCount += 1;
+            if (layoutFailureCount >= 3) {
+              layoutFailed = true;
+              await disposeLayoutDetector(detector);
+              detector = null;
+            }
             if (!layoutWarningAdded) {
               warnings.push("部分页面版面分析失败，复杂页面将保留原版，文字页按基础方式重排。");
               layoutWarningAdded = true;
@@ -631,10 +1159,8 @@ async function addHybridBook(
         }
 
         let lines = textPage.lines;
-        const nativeLength = meaningfulLength(lines.map((line) => line.text).join("\n"));
-        const needsOcr = settings.ocr && (nativeLength < 24 || analysis.kind === "mixed");
-        if (needsOcr) {
-          const engine = await ensureOcr();
+        if (needsOcr && ocrCanvas) {
+          let engine = await ensureOcr();
           if (engine) {
             try {
               onProgress({
@@ -644,28 +1170,113 @@ async function addHybridBook(
                 totalPages,
                 message: `正在识别文字 · 第 ${pageNumber} / ${totalPages} 页`,
               });
-              const ocrLines = await abortable(withTimeout(
-                engine.recognize(rendered.canvas, textPage.width, textPage.height, signal),
-                OCR_INFERENCE_TIMEOUT_MS,
-                "OCR 识别超时",
-              ), signal);
-              lines = engine.label === "飞桨 PaddleOCR"
-                ? await mergePaddleLines(lines, ocrLines)
-                : nativeLength < 24
-                  ? ocrLines
-                  : lines;
+              const useRegions = !fullPageScan && regions.some((region) => OCR_TEXT_LABELS.has(region.label));
+              let activeCanvas = ocrCanvas;
+              let run = await recognizeWithEngine(engine, activeCanvas, textPage, regions, profile, useRegions);
+              const module: OcrModule = ocrModule ?? await import("./ocr");
+              ocrModule = module;
+              let cer = module.estimateOcrCer(textPage.lines, run.lines.filter((line) => line.source === "ocr"));
+              if (cer > 0.25 && ocrDpi < 210 && !useRegions) {
+                const higher = await renderPdfPageCanvas(pdfPage, { dpi: Math.min(210, ocrDpi + 30) });
+                activeCanvas = higher.canvas;
+                canvases.add(activeCanvas);
+                metrics.retriedPages += 1;
+                const retried = await recognizeWithEngine(engine, activeCanvas, textPage, regions, profile, useRegions);
+                const retriedCer = module.estimateOcrCer(textPage.lines, retried.lines.filter((line) => line.source === "ocr"));
+                if (retriedCer < cer || (retried.metrics.averageConfidence ?? 0) > (run.metrics.averageConfidence ?? 0)) {
+                  run = retried;
+                  cer = retriedCer;
+                }
+              }
+              lines = run.lines;
+              const lowConfidence = run.lowConfidenceLines;
+              if (ocrEngineModel === "tiny" && engine.label === "飞桨 PaddleOCR" && lowConfidence.length) {
+                const { getPaddleModelCacheInfo } = await import("./models");
+                const mobileCache = await getPaddleModelCacheInfo("mobile").catch(() => null);
+                if (mobileCache?.complete) {
+                  const selectedRegions = useRegions
+                    ? regions.filter((region) => lowConfidence.some((line) => line.box
+                      && line.box.x < region.x + region.width && line.box.x + line.box.width > region.x
+                      && line.box.y < region.y + region.height && line.box.y + line.box.height > region.y))
+                    : undefined;
+                  if (!useRegions || selectedRegions?.length) {
+                    onProgress({
+                      stage: "processing",
+                      percent: 15 + (pageNumber / totalPages) * 70,
+                      currentPage: pageNumber,
+                      totalPages,
+                      message: `轻量模型置信度偏低，正在用标准模型复核低置信区域 · 第 ${pageNumber} / ${totalPages} 页`,
+                    });
+                    await module.disposeOcrEngine(engine);
+                    ocrEngine = null;
+                    ocrEngineModel = null;
+                    const mobileEngine = await ensureOcr("mobile");
+                    if (mobileEngine) {
+                      const mobileRun = await recognizeWithEngine(mobileEngine, activeCanvas, textPage, regions, profile, useRegions, selectedRegions);
+                      lines = module.mergeNativeAndOcrLines(run.lines, mobileRun.lines, textPage.width, textPage.height);
+                      run = {
+                        ...run,
+                        lines,
+                        metrics: {
+                          ...mobileRun.metrics,
+                          totalMs: run.metrics.totalMs + mobileRun.metrics.totalMs,
+                          averageConfidence: Math.max(run.metrics.averageConfidence ?? 0, mobileRun.metrics.averageConfidence ?? 0),
+                        },
+                      };
+                    }
+                  }
+                }
+              }
+              metrics.ocrPages += 1;
+              ocrRuns.push({ confidence: run.metrics.averageConfidence ?? 0, elapsedMs: run.metrics.totalMs });
+              ocrFailureCount = 0;
             } catch (error) {
               throwIfAborted(signal);
-              if (isAbortError(error)) throw error;
-              ocrFailed = true;
-              const module = ocrModule ?? await import("./ocr");
-              await module.disposeOcrEngine(ocrEngine);
-              ocrEngine = null;
-              if (!ocrWarningAdded) {
-                warnings.push("部分页面 OCR 识别失败，未识别的页面仍保留原始图像或文字层。");
-                ocrWarningAdded = true;
+              if (isAbortError(error) || isMemoryError(error)) {
+                if (isMemoryError(error)) {
+                  ocrFailed = true;
+                  await ocrModule?.disposeOcrEngine(ocrEngine);
+                  ocrEngine = null;
+                  ocrEngineModel = null;
+                }
+                throw error;
+              }
+              metrics.retriedPages += 1;
+              try {
+                if (ocrModule && ocrEngine) {
+                  await ocrModule.disposeOcrEngine(ocrEngine);
+                  ocrEngine = null;
+                  ocrEngineModel = null;
+                }
+                engine = await ensureOcr();
+                if (!engine) throw error;
+                const retry = await renderPdfPageCanvas(pdfPage, { dpi: Math.max(120, ocrDpi - 30) });
+                canvases.add(retry.canvas);
+                const useRegions = !fullPageScan && regions.some((region) => OCR_TEXT_LABELS.has(region.label));
+                const retried = await recognizeWithEngine(engine, retry.canvas, textPage, regions, profile, useRegions);
+                lines = retried.lines;
+                metrics.ocrPages += 1;
+                ocrRuns.push({ confidence: retried.metrics.averageConfidence ?? 0, elapsedMs: retried.metrics.totalMs });
+                ocrFailureCount = 0;
+              } catch (retryError) {
+                throwIfAborted(signal);
+                if (isAbortError(retryError) || isMemoryError(retryError)) throw retryError;
+                metrics.ocrFallbackPages += 1;
+                ocrFailureCount += 1;
+                if (ocrFailureCount >= 3 || isMemoryError(error)) {
+                  ocrFailed = true;
+                  await ocrModule?.disposeOcrEngine(ocrEngine);
+                  ocrEngine = null;
+                  ocrEngineModel = null;
+                }
+                if (!ocrWarningAdded) {
+                  warnings.push("部分页面 OCR 识别失败，未识别的页面仍保留原始图像或文字层。");
+                  ocrWarningAdded = true;
+                }
               }
             }
+          } else {
+            metrics.ocrFallbackPages += 1;
           }
         }
 
@@ -684,21 +1295,24 @@ async function addHybridBook(
         lines = normalizedPage.lines.map((line) => ({ ...line, text: convertScript(line.text) }));
         normalizedPage = { ...normalizedPage, lines };
         const orderedPage: PdfTextPage = normalizedPage;
-        if (regions.length) lines = orderLinesByLayout(orderedPage, regions);
+        lines = regions.length
+          ? orderLinesByLayout(orderedPage, regions)
+          : withLineGaps(orderLinesGeometrically(lines, normalizedPage.width, normalizedPage.height));
+        normalizedPage = { ...normalizedPage, lines };
         const hasText = meaningfulLength(lines.map((line) => line.text).join("\n")) > 0;
         let mode: "reflow" | "image" = "image";
         let plan: LayoutPlan | null = null;
         const allowVerticalReflow = verticalDetected && settings.verticalMode === "horizontal";
         if (!preserveVertical && hasText && (settings.mode !== "image" || allowVerticalReflow)) {
-          if (settings.layoutAnalysis && !layoutFailed) {
-            if ((pageLayoutFailed || !regions.length) && analysis.kind !== "text" && settings.mode !== "reflow") {
-              mode = "image";
+          if (settings.layoutAnalysis && !layoutFailed && !fullPageScan) {
+            if (pageLayoutFailed || !regions.length) {
+              mode = settings.mode === "reflow" || profile.route === "native" ? "reflow" : "image";
             } else {
-              plan = planPageLayout({ ...normalizedPage, lines }, regions);
+              plan = planPageLayout(normalizedPage, regions);
               mode = plan.safeToReflow ? "reflow" : "image";
             }
-          } else if (settings.mode === "reflow" || analysis.kind === "text") {
-            mode = "reflow";
+          } else {
+            mode = settings.mode === "reflow" || profile.route === "native" ? "reflow" : "image";
           }
         }
         if (allowVerticalReflow && mode === "image" && !layoutWarningAdded) {
@@ -707,32 +1321,79 @@ async function addHybridBook(
         }
 
         let figures: FigureAsset[] = [];
+        const hasFigureBlocks = plan?.blocks.some((block) => block.kind !== "text" && block.kind !== "caption") ?? false;
+        if (!exportCanvas && (mode === "image" || hasFigureBlocks || profile.figures.length)) {
+          const targetWidth = Math.max(1, Math.round(normalizedPage.width * settings.dpi / 72));
+          const targetHeight = Math.max(1, Math.round(normalizedPage.height * settings.dpi / 72));
+          const pageOriginal = fullPageScan ? findFullPageEmbeddedImage(embeddedImages) : undefined;
+          if (pageOriginal) {
+            exportCanvas = pageOriginal;
+          } else {
+            const rendered = await renderPdfPageCanvas(pdfPage, { dpi: settings.dpi });
+            canvases.add(rendered.canvas);
+            exportCanvas = scaleCanvasForExport(rendered.canvas, targetWidth, targetHeight);
+            canvases.add(exportCanvas);
+          }
+        }
+        const collectFigure = async (block: Exclude<LayoutBlock, { kind: "text" | "caption" }>) => {
+          if (!exportCanvas) throw new Error("插图导出画布不可用");
+          const original = findEmbeddedFigure(embeddedImages, block.region);
+          let figure = await cropFigure(exportCanvas, block.region, pageNumber, figures.length, block.kind === "figure" ? convertScript(block.caption) : "", original);
+          const duplicate = figureAssets.get(figure.hash);
+          if (duplicate) {
+            figure = { ...duplicate, caption: figure.caption || duplicate.caption };
+          } else {
+            figureAssets.set(figure.hash, figure);
+          }
+          figures.push(figure);
+        };
+        const collectIndependentFigures = async () => {
+          for (const figureRegion of profile.figures) {
+            const region = { ...figureRegion.box, label: "figure", readingOrder: figureRegion.box.y, score: 1 };
+            if (plan?.blocks.some((block) => block.kind !== "text" && block.kind !== "caption"
+              && intersectionArea(block.region, region) / Math.max(0.000001, block.region.width * block.region.height) >= 0.45)) continue;
+            await collectFigure({ kind: "figure", readingOrder: figures.length, region, caption: "" });
+          }
+        };
         if (mode === "reflow" && plan) {
           try {
-            let figureIndex = 0;
             for (const block of plan.blocks) {
-              if (block.kind !== "figure") continue;
-              figures.push(await cropFigure(rendered.canvas, block.region, pageNumber, figureIndex, convertScript(block.caption)));
-              figureIndex += 1;
+              if (block.kind !== "text" && block.kind !== "caption") await collectFigure(block);
             }
           } catch {
             mode = "image";
             figures = [];
             if (!layoutWarningAdded) {
-              warnings.push("部分插图无法安全裁剪，相关页面已保留原版。");
+              warnings.push("部分插图或复杂内容无法安全裁剪，相关页面已保留原版。");
               layoutWarningAdded = true;
             }
           }
         }
+        if (mode === "image" && profile.figures.length) {
+          try {
+            await collectIndependentFigures();
+          } catch {
+            figures = [];
+          }
+        }
+        for (const figure of figures) {
+          if (figureManifest.has(figure.file)) continue;
+          figureManifest.add(figure.file);
+          zip.file(`OEBPS/${figure.file}`, figure.blob, { compression: "STORE" });
+          manifest.push(`<item id="figure-${figureManifest.size}" href="${figure.file}" media-type="${figure.mime}" />`);
+        }
 
         const pageFile = `text/page-${String(pageNumber).padStart(4, "0")}.xhtml`;
         if (mode === "image") {
-          hasImage = true;
+          if (!exportCanvas) throw new Error("页面导出画布不可用");
           const imageName = `page-${String(pageNumber).padStart(4, "0")}.jpg`;
           const imageHref = `images/${imageName}`;
-          const imageBlob = await canvasToBlob(rendered.canvas, "image/jpeg", settings.quality);
+          const exportWidth = exportCanvas.width;
+          const exportHeight = exportCanvas.height;
+          const imageBlob = await canvasToBlob(exportCanvas, "image/jpeg", settings.quality);
+          hasImage = true;
           zip.file(`OEBPS/${imageHref}`, imageBlob, { compression: "STORE" });
-          zip.file(`OEBPS/${pageFile}`, imagePageXhtml(settings.title, pageNumber, rendered.width, rendered.height, lines, settings.language, preserveVertical), { compression: "DEFLATE" });
+          zip.file(`OEBPS/${pageFile}`, imagePageXhtml(settings.title, pageNumber, exportWidth, exportHeight, lines, settings.language, preserveVertical, figures), { compression: "DEFLATE" });
           if (pageNumber === 1 && settings.includeCover) coverImage = { file: imageHref, blob: imageBlob };
           if (!coverImage || coverImage.file !== imageHref) {
             manifest.push(`<item id="page-image-${pageNumber}" href="${imageHref}" media-type="image/jpeg" />`);
@@ -741,22 +1402,32 @@ async function addHybridBook(
           spine.push(`<itemref idref="page-${pageNumber}" properties="rendition:layout-pre-paginated" />`);
         } else {
           hasReflow = true;
-          for (const [index, figure] of figures.entries()) {
-            zip.file(`OEBPS/${figure.file}`, figure.blob, { compression: "STORE" });
-            manifest.push(`<item id="figure-${pageNumber}-${index + 1}" href="${figure.file}" media-type="image/png" />`);
-          }
           const blocks = plan?.blocks ?? [{ kind: "text" as const, readingOrder: 1, lines, title: false }];
-          const bodySize = bodyFontSize([normalizedPage]);
-          zip.file(`OEBPS/${pageFile}`, reflowPageXhtml(settings.title, pageNumber, blocks, figures, bodySize, settings.language), { compression: "DEFLATE" });
+          zip.file(`OEBPS/${pageFile}`, reflowPageXhtml(settings.title, pageNumber, blocks, figures, globalBodySize, settings.language), { compression: "DEFLATE" });
           manifest.push(`<item id="page-${pageNumber}" href="${pageFile}" media-type="application/xhtml+xml" />`);
           spine.push(`<itemref idref="page-${pageNumber}" />`);
         }
         pageEntries.push({ title: `第 ${pageNumber} 页`, page: pageNumber, file: pageFile });
+      } catch (error) {
+        throwIfAborted(signal);
+        if (isAbortError(error) || isMemoryError(error)) throw error;
+        warnings.push(`第 ${pageNumber} 页处理失败，已用空白占位页隔离该错误。`);
+        const pageFile = `text/page-${String(pageNumber).padStart(4, "0")}.xhtml`;
+        zip.file(`OEBPS/${pageFile}`, `${XML_DECLARATION}
+<html xmlns="${XHTML_NS}" xmlns:epub="${EPUB_NS}" xml:lang="${escapeXml(settings.language)}"><head><meta charset="utf-8" /><title>${escapeXml(settings.title)} · 第 ${pageNumber} 页</title><link rel="stylesheet" type="text/css" href="../styles/book.css" /></head><body><section class="reflow-page" data-source-page="${pageNumber}"><p>此页在处理时遇到错误，已跳过。</p></section></body></html>`, { compression: "DEFLATE" });
+        manifest.push(`<item id="page-${pageNumber}" href="${pageFile}" media-type="application/xhtml+xml" />`);
+        spine.push(`<itemref idref="page-${pageNumber}" />`);
+        pageEntries.push({ title: `第 ${pageNumber} 页`, page: pageNumber, file: pageFile });
+        hasReflow = true;
       } finally {
-        page.cleanup();
-        if (rendered) {
-          rendered.canvas.width = 1;
-          rendered.canvas.height = 1;
+        for (const image of new Set(embeddedImages.map((entry) => entry.canvas))) {
+          image.width = 1;
+          image.height = 1;
+        }
+        page?.cleanup();
+        for (const canvas of canvases) {
+          canvas.width = 1;
+          canvas.height = 1;
         }
       }
     }
@@ -774,8 +1445,15 @@ async function addHybridBook(
       file: group[0].file,
     });
   }
+  metrics.averageOcrConfidence = ocrRuns.length
+    ? ocrRuns.reduce((total, run) => total + run.confidence, 0) / ocrRuns.length
+    : 0;
+  metrics.averageOcrMs = ocrRuns.length
+    ? ocrRuns.reduce((total, run) => total + run.elapsedMs, 0) / ocrRuns.length
+    : 0;
+  const entries = mergeTocWithOutline(sections, analysis.outline);
   const mode = hasReflow && hasImage ? "mixed" : hasImage ? "image" : "reflow";
-  return { entries: sections, manifest: manifest.join("\n"), spine: spine.join("\n"), warnings, mode, pageCount: totalPages, coverImage };
+  return { entries, manifest: manifest.join("\n"), spine: spine.join("\n"), warnings, metrics, mode, pageCount: totalPages, coverImage };
 }
 
 export async function convertPdfToEbook(
@@ -802,6 +1480,7 @@ export async function convertPdfToEbook(
   const warnings: string[] = [];
   const useHybrid = settings.mode === "image"
     || analysis.kind !== "text"
+    || analysis.hasIllustrations
     || settings.layoutAnalysis
     || settings.ocr
     || (analysis.hasVerticalText && settings.verticalMode !== "horizontal");
@@ -834,7 +1513,7 @@ export async function convertPdfToEbook(
 
     onProgress({ stage: "packaging", percent: 86, currentPage: entries.length, totalPages: entries.length, message: "正在整理电子书内容" });
     const epubBlob = await zip.generateAsync(
-      { type: "blob", mimeType: "application/epub+zip", compression: "DEFLATE", compressionOptions: { level: 3 }, streamFiles: false },
+      { type: "blob", mimeType: "application/epub+zip", compression: "DEFLATE", compressionOptions: { level: 3 }, streamFiles: true },
       (metadata) => onProgress({ stage: "packaging", percent: 86 + metadata.percent * 0.08, currentPage: entries.length, totalPages: entries.length, message: `正在压缩内容 · ${Math.round(metadata.percent)}%` }),
     );
     const format: EbookFormat = settings.outputFormat;
@@ -856,6 +1535,7 @@ export async function convertPdfToEbook(
       format,
       chapters: entries,
       warnings,
+      metrics: result.metrics,
     };
   } finally {
     let timeout: ReturnType<typeof setTimeout> | undefined;

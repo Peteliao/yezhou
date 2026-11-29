@@ -23,6 +23,13 @@ export interface EbookExportResult {
   warnings: string[];
 }
 
+export function buildChapterPackageEntries(chapters: Array<{ file: string }>): { manifest: string; spine: string } {
+  return {
+    manifest: chapters.map((chapter, index) => `<item id="chapter-${index + 1}" href="${escapeXml(chapter.file)}" media-type="application/xhtml+xml" />`).join("\n"),
+    spine: chapters.map((_, index) => `<itemref idref="chapter-${index + 1}" />`).join("\n"),
+  };
+}
+
 interface ManifestItem {
   id: string;
   href: string;
@@ -245,43 +252,62 @@ async function parseEpub(blob: Blob, signal?: AbortSignal): Promise<ParsedEpub> 
 
 function fb2Section(document: EpubDocument, documentIndex: number, imagesByNode: Map<Element, EpubImage>): string {
   let skippedHeading = false;
-  const render = (container: Element): string => {
+  let openSection = false;
+  const renderInline = (node: Node): string => {
+    if (node.nodeType === Node.TEXT_NODE) return escapeXml(node.textContent ?? "");
+    if (node.nodeType !== Node.ELEMENT_NODE) return "";
+    const element = node as Element;
+    const tag = localName(element);
+    if (tag === "br") return "<empty-line/>";
+    const content = Array.from(element.childNodes).map(renderInline).join("");
+    if (tag === "strong" || tag === "b") return `<strong>${content}</strong>`;
+    if (tag === "em" || tag === "i") return `<emphasis>${content}</emphasis>`;
+    if (tag === "sub") return `<sub>${content}</sub>`;
+    if (tag === "sup") return `<sup>${content}</sup>`;
+    return content;
+  };
+  const render = (container: Node): string => {
     const output: string[] = [];
-    for (const child of Array.from(container.children)) {
-      const tag = localName(child);
-      if (tag === "script" || tag === "style") continue;
-      const image = imagesByNode.get(child);
+    for (const child of Array.from(container.childNodes)) {
+      if (child.nodeType === Node.TEXT_NODE) {
+        const text = normalizedText(child.textContent);
+        if (text) output.push(`<p>${escapeXml(text)}</p>`);
+        continue;
+      }
+      if (child.nodeType !== Node.ELEMENT_NODE) continue;
+      const element = child as Element;
+      const tag = localName(element);
+      if (tag === "script" || tag === "style" || tag === "br" || tag === "hr") continue;
+      const image = imagesByNode.get(element);
       if (image) {
-        output.push(`<p><a href="#${image.id}"><img src="#${image.id}" alt="${escapeXml(normalizedText(child.getAttribute("alt")))}" /></a></p>`);
+        output.push(`<p><a href="#${image.id}"><img src="#${image.id}" alt="${escapeXml(normalizedText(element.getAttribute("alt")))}" /></a></p>`);
         continue;
       }
-      const text = normalizedText(child.textContent);
-      if (tag === "img") {
-        const source = child.getAttribute("src") ?? "";
-        const dataImage = source.startsWith("data:") ? source : "";
-        if (dataImage) output.push(`<p><img src="${escapeXml(dataImage)}" alt="${escapeXml(normalizedText(child.getAttribute("alt")))}" /></p>`);
-        continue;
-      }
+      const text = normalizedText(element.textContent);
+      if (tag === "img") continue;
       if (/^h[1-6]$/.test(tag) && text) {
         if (!skippedHeading && text === document.title) {
           skippedHeading = true;
           continue;
         }
-        output.push(`<p><strong>${escapeXml(text)}</strong></p>`);
+        if (openSection) output.push("</section>");
+        output.push(`<section><title><p>${renderInline(element)}</p></title>`);
+        openSection = true;
         continue;
       }
-      if ((tag === "p" || tag === "figcaption" || tag === "li") && text) {
-        output.push(`<p>${escapeXml(text)}</p>`);
+      if (tag === "p" || tag === "figcaption" || tag === "li") {
+        const inline = renderInline(element);
+        if (normalizedText(inline.replace(/<[^>]+>/g, ""))) output.push(`<p>${inline}</p>`);
         continue;
       }
-      if (tag === "br") continue;
-      const nested = render(child);
+      const nested = render(element);
       if (nested) output.push(nested);
-      else if (text && !["img", "hr"].includes(tag)) output.push(`<p>${escapeXml(text)}</p>`);
+      else if (text) output.push(`<p>${renderInline(element)}</p>`);
     }
     return output.join("\n");
   };
-  return `<section id="document-${documentIndex + 1}">\n<title><p>${escapeXml(document.title)}</p></title>\n${render(document.body)}\n</section>`;
+  const content = render(document.body);
+  return `<section id="document-${documentIndex + 1}">\n<title><p>${escapeXml(document.title)}</p></title>\n${content}\n${openSection ? "</section>" : ""}\n</section>`;
 }
 
 async function exportFb2(epub: ParsedEpub, signal?: AbortSignal): Promise<EbookExportResult> {
@@ -372,12 +398,26 @@ async function exportHtml(epub: ParsedEpub, signal?: AbortSignal): Promise<Ebook
 
   const shell = document.implementation.createHTMLDocument(epub.metadata.title);
   const main = shell.createElement("main");
+  const tocEntries: Array<{ id: string; title: string; level: number }> = [];
   for (const [index, document] of epub.documents.entries()) {
     const section = shell.createElement("section");
     section.className = "source-page";
     section.id = `document-${index + 1}`;
+    tocEntries.push({ id: section.id, title: document.title, level: 1 });
     for (const child of Array.from(document.body.childNodes)) {
       section.appendChild(shell.importNode(child, true));
+    }
+    let skippedTitle = false;
+    for (const heading of Array.from(section.querySelectorAll("h1,h2,h3,h4,h5,h6"))) {
+      const title = normalizedText(heading.textContent);
+      if (!title) continue;
+      if (!skippedTitle && title === document.title) {
+        skippedTitle = true;
+        continue;
+      }
+      const id = `heading-${tocEntries.length + 1}`;
+      heading.id = id;
+      tocEntries.push({ id, title, level: Math.min(6, Number(localName(heading).slice(1)) || 2) });
     }
     for (const image of Array.from(section.querySelectorAll("img"))) {
       const source = image.getAttribute("src") ?? "";
@@ -389,11 +429,11 @@ async function exportHtml(epub: ParsedEpub, signal?: AbortSignal): Promise<Ebook
     main.appendChild(section);
   }
 
-  const toc = epub.documents.map((document, index) =>
-    `<li><a href="#document-${index + 1}">${escapeHtml(document.title)}</a></li>`,
+  const toc = tocEntries.map((entry) =>
+    `<li class="toc-level-${entry.level}"><a href="#${entry.id}">${escapeHtml(entry.title)}</a></li>`,
   ).join("");
   const html = `<!doctype html>
-<html lang="${escapeHtml(epub.metadata.language)}"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" /><title>${escapeHtml(epub.metadata.title)}</title><style>${epub.css}\nbody{max-width:72rem;margin:0 auto;padding:2rem;background:#fffef9;color:#252820}.source-page{break-after:page;margin-bottom:3rem}.source-page .page{height:auto}.source-page .page img{height:auto;max-width:100%}.source-page img{max-width:100%;height:auto}.source-page .cover{min-height:60vh}.book-header{text-align:center;margin-bottom:2rem}.book-header nav{text-align:left;max-width:42rem;margin:2rem auto}.toc{columns:2;line-height:1.8}.ocr-text{color:transparent;user-select:text}</style></head><body><header class="book-header"><h1>${escapeHtml(epub.metadata.title)}</h1>${epub.metadata.author ? `<p>${escapeHtml(epub.metadata.author)}</p>` : ""}<nav aria-label="目录"><ol class="toc">${toc}</ol></nav></header>${main.innerHTML}</body></html>`;
+<html lang="${escapeHtml(epub.metadata.language)}"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" /><title>${escapeHtml(epub.metadata.title)}</title><style>${epub.css}\nbody{max-width:72rem;margin:0 auto;padding:2rem;background:#fffef9;color:#252820}.source-page{break-after:page;margin-bottom:3rem}.source-page .page{height:auto}.source-page .page img{height:auto;max-width:100%}.source-page img{max-width:100%;height:auto}.source-page .cover{min-height:60vh}.book-header{text-align:center;margin-bottom:2rem}.book-header nav{text-align:left;max-width:42rem;margin:2rem auto}.toc{columns:2;line-height:1.8}.toc-level-2{padding-left:1rem}.toc-level-3,.toc-level-4,.toc-level-5,.toc-level-6{padding-left:2rem}.ocr-text{color:transparent;user-select:text}</style></head><body><header class="book-header"><h1>${escapeHtml(epub.metadata.title)}</h1>${epub.metadata.author ? `<p>${escapeHtml(epub.metadata.author)}</p>` : ""}<nav aria-label="目录"><ol class="toc">${toc}</ol></nav></header>${main.innerHTML}</body></html>`;
   return {
     blob: new Blob([html], { type: EBOOK_FORMATS.html.mimeType }),
     filename: "",

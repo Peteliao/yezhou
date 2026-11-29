@@ -36,6 +36,8 @@ import {
 } from "lucide-react";
 import { abortable, analyzePdf } from "./lib/pdf";
 import { convertPdfToEbook } from "./lib/epub";
+import { pageNeedsOcr } from "./lib/algorithms";
+import { version } from "../package.json";
 import { EBOOK_FORMATS } from "./lib/ebook-formats";
 import {
   clearLayoutModelCache,
@@ -86,9 +88,11 @@ const DEFAULT_SETTINGS: ConversionSettings = {
 
 function requiredModelsFor(settings: ConversionSettings, analysis: PdfAnalysis | null): ModelKey[] {
   const required: ModelKey[] = [];
-  if (settings.ocr && (settings.mode === "image" || analysis?.kind !== "text")) {
-    required.push(settings.ocrModel === "tiny" ? "ocr-tiny" : "ocr-mobile");
-  }
+  const needsOcr = settings.ocr && (
+    settings.mode === "image"
+    || Boolean(analysis?.pageProfiles.some((profile) => pageNeedsOcr(profile.route, profile.nativeLength, profile.nativeQuality)))
+  );
+  if (needsOcr) required.push(settings.ocrModel === "tiny" ? "ocr-tiny" : "ocr-mobile");
   if (settings.layoutAnalysis && settings.mode !== "image") required.push("layout");
   return required;
 }
@@ -107,6 +111,11 @@ function friendlyError(error: unknown): string {
     return error.message;
   }
   return "操作失败，请重试。";
+}
+
+function releaseWarmSessions(): void {
+  void import("./lib/ocr").then((module) => module.disposeWarmedOcrEngine()).catch(() => undefined);
+  void import("./lib/layout").then((module) => module.disposeWarmedLayoutDetector()).catch(() => undefined);
 }
 
 function Toggle({
@@ -270,7 +279,9 @@ export default function App() {
   const analysisRequestRef = useRef(0);
 
   const busy = phase === "analyzing" || phase === "converting";
-  const effectiveMode = settings.mode === "auto" ? (analysis?.kind === "text" ? "reflow" : "image") : settings.mode;
+  const effectiveMode = settings.mode === "auto"
+    ? (analysis?.kind === "text" && !analysis.hasIllustrations ? "reflow" : "image")
+    : settings.mode;
 
   useEffect(() => () => {
     if (coverUrl) URL.revokeObjectURL(coverUrl);
@@ -283,6 +294,7 @@ export default function App() {
   useEffect(() => () => {
     abortRef.current?.abort();
     modelAbortRef.current?.abort();
+    releaseWarmSessions();
   }, []);
 
   useEffect(() => {
@@ -360,8 +372,9 @@ export default function App() {
         title: nextAnalysis.title,
         author: nextAnalysis.author,
         language: nextAnalysis.detectedLanguage ?? "zh-CN",
-        ocr: nextAnalysis.kind !== "text",
-        layoutAnalysis: nextAnalysis.kind !== "text",
+        ocr: nextAnalysis.pageProfiles.some((profile) => pageNeedsOcr(profile.route, profile.nativeLength, profile.nativeQuality)),
+        layoutAnalysis: nextAnalysis.pageProfiles.some((profile) => profile.route === "mixed")
+          || (nextAnalysis.kind === "text" && nextAnalysis.hasIllustrations),
         ocrLanguage: nextAnalysis.detectedLanguage?.startsWith("en")
           ? "en"
           : nextAnalysis.detectedLanguage?.startsWith("ja")
@@ -393,6 +406,7 @@ export default function App() {
   const reset = () => {
     abortRef.current?.abort();
     modelAbortRef.current?.abort();
+    releaseWarmSessions();
     autoConvertAfterModelsRef.current = false;
     verticalChoiceRef.current?.reject(new DOMException("转换已取消", "AbortError"));
     verticalChoiceRef.current = null;
@@ -470,26 +484,24 @@ export default function App() {
     setModelProgress({ message: kind === "layout" ? "正在检查版面分析能力" : `正在准备飞桨 OCR ${modelLabel}模型`, percent: null });
     try {
       if (kind !== "layout") {
-        const { createPaddleOcrEngine, disposeOcrEngine } = await import("./lib/ocr");
-        const engine = await createPaddleOcrEngine({ ...conversionSettings, ocrModel: ocrVariant }, (modelProgress) => {
+        const { prewarmPaddleOcrEngine } = await import("./lib/ocr");
+        await prewarmPaddleOcrEngine({ ...conversionSettings, ocrModel: ocrVariant }, (modelProgress) => {
           if (controller.signal.aborted) return;
           setModelProgress({
             message: modelProgress.cached ? `飞桨 OCR ${modelLabel}模型已命中缓存` : `正在下载飞桨 OCR ${modelLabel}模型`,
             percent: modelProgress.totalBytes ? Math.min(100, (modelProgress.loadedBytes / modelProgress.totalBytes) * 100) : null,
           });
         }, controller.signal);
-        await disposeOcrEngine(engine);
       } else {
-        const { createLayoutDetector, disposeLayoutDetector } = await import("./lib/layout");
-        const detector = await createLayoutDetector((layoutProgress) => {
+        const { prewarmLayoutDetector } = await import("./lib/layout");
+        await prewarmLayoutDetector((layoutProgress) => {
           if (controller.signal.aborted) return;
           const match = layoutProgress.message.match(/(\d+)%/);
           setModelProgress({ message: layoutProgress.message, percent: match ? Number(match[1]) : null });
         }, analysis?.pageCount ?? 0, controller.signal);
-        await disposeLayoutDetector(detector);
       }
       if (!controller.signal.aborted) {
-        setModelProgress({ message: "模型已准备好，转换时可直接使用", percent: 100 });
+        setModelProgress({ message: "模型已预热，转换时可直接使用", percent: 100 });
         await refreshModelCache();
       }
       return true;
@@ -615,7 +627,11 @@ export default function App() {
   };
 
   const kindLabel = analysis?.kind === "text" ? "文字版" : analysis?.kind === "mixed" ? "混合版" : "扫描版";
-  const smartMixed = settings.mode === "auto" && analysis?.kind !== "text";
+  const smartMixed = settings.mode === "auto" && (
+    analysis?.kind !== "text"
+    || Boolean(analysis?.hasIllustrations)
+    || Boolean(analysis?.pageProfiles.some((profile) => profile.route === "mixed"))
+  );
   const showImageOptions = effectiveMode === "image" || smartMixed || (analysis?.kind !== "text" && settings.mode === "reflow");
   const modeLabel = smartMixed ? "智能混合" : effectiveMode === "reflow" ? "流式重排" : "固定版面";
   const resultModeLabel = result?.mode === "mixed" ? "智能混合" : result?.mode === "image" ? "固定版面" : "流式重排";
@@ -644,6 +660,7 @@ export default function App() {
         </a>
         <div className="header-actions">
           <span className="local-badge"><ShieldCheck size={15} /> 100% 本地处理</span>
+          <span className="version-badge" title={`页舟版本 ${version}`}>v{version}</span>
           <button type="button" className="header-button" onClick={() => setModelOpen(true)} disabled={busy}><Database size={16} /> 模型与缓存</button>
           <button type="button" className="help-button" onClick={() => setHelpOpen(true)}><CircleHelp size={17} /> 使用指南</button>
         </div>
@@ -866,6 +883,11 @@ export default function App() {
                       <span><strong>{result.pageCount}</strong>页数</span>
                       <span><strong>{resultModeLabel}</strong>排版</span>
                     </div>
+                    {result.metrics.ocrPages > 0 && (
+                      <div className="result-metrics">
+                        OCR {result.metrics.ocrPages} 页 · 平均置信度 {Math.round(result.metrics.averageOcrConfidence * 100)}% · 平均 {Math.round(result.metrics.averageOcrMs)} ms/页
+                      </div>
+                    )}
                     <a className="primary-button download-button" href={downloadUrl} download={result.filename}><Download size={19} /> 下载 {resultFormatLabel}</a>
                     <button type="button" className="secondary-button adjust-button" onClick={() => setPhase("ready")}><RotateCcw size={15} /> 调整设置</button>
                     <span className="download-hint"><FolderDown size={14} /> 文件已在本地生成，点击后由浏览器保存</span>

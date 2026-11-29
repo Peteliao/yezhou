@@ -1,33 +1,39 @@
-import {
-  GlobalWorkerOptions,
-  OPS,
-  getDocument,
-  type PDFDocumentLoadingTask,
-  type PDFDocumentProxy,
-  type PDFPageProxy,
+import type {
+  PDFDocumentLoadingTask,
+  PDFDocumentProxy,
+  PDFPageProxy,
 } from "pdfjs-dist";
+import { GlobalWorkerOptions, OPS, getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 import type { TextContent } from "pdfjs-dist/types/src/display/api";
-import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
-import type { PdfAnalysis, PdfKind } from "../types";
+import type { PdfAnalysis, PdfFigureRegion, PdfKind, PdfOutlineEntry, PdfPageProfile, PdfRegionProfile } from "../types";
+import {
+  chooseOcrDpi,
+  isHeadingLine as isHeadingLineAlgorithm,
+  isVerticalTextItem,
+  linesToParagraphs as linesToParagraphsAlgorithm,
+  meaningfulLength,
+  nativeLinesFromItems,
+  orderLinesGeometrically,
+  routePage,
+  textItemGeometry as textItemGeometryAlgorithm,
+  textQuality,
+  withLineGaps,
+  type AlgorithmLine,
+  type NativeTextItem,
+} from "./algorithms";
 
-GlobalWorkerOptions.workerSrc = workerUrl;
+export { meaningfulLength } from "./algorithms";
 
-const pdfAssetRoot = new URL("pdfjs/", document.baseURI).href;
+function pdfAssetRoot(): string {
+  return new URL("pdfjs/", document.baseURI).href;
+}
 
-export interface PdfLine {
-  text: string;
-  x: number;
-  y: number;
-  width: number;
-  fontSize: number;
+export interface PdfLine extends AlgorithmLine {
   fontFamily: string;
   bold: boolean;
   gapAfter: number;
-  layoutTitle?: boolean;
-  source?: "native" | "ocr" | "fallback";
-  writingMode?: "horizontal" | "vertical";
-  verticalColumn?: number;
-  box?: { x: number; y: number; width: number; height: number };
+  headingLevel?: number;
+  outlineTitle?: string;
 }
 
 export interface PdfTextPage {
@@ -47,12 +53,14 @@ export interface RenderedPage {
 
 export async function createPdfTask(file: File): Promise<PDFDocumentLoadingTask> {
   const data = new Uint8Array(await file.arrayBuffer());
+  const assetRoot = pdfAssetRoot();
+  GlobalWorkerOptions.workerSrc = new URL("../../node_modules/pdfjs-dist/legacy/build/pdf.worker.min.mjs", import.meta.url).href;
   return getDocument({
     data,
-    cMapUrl: `${pdfAssetRoot}cmaps/`,
+    cMapUrl: `${assetRoot}cmaps/`,
     cMapPacked: true,
-    standardFontDataUrl: `${pdfAssetRoot}standard_fonts/`,
-    wasmUrl: `${pdfAssetRoot}wasm/`,
+    standardFontDataUrl: `${assetRoot}standard_fonts/`,
+    wasmUrl: `${assetRoot}wasm/`,
     useSystemFonts: true,
   });
 }
@@ -83,10 +91,6 @@ export function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise
   });
 }
 
-export function meaningfulLength(text: string): number {
-  return text.replace(/[\s\u0000\u00ad]/g, "").length;
-}
-
 function titleFromFilename(filename: string): string {
   const stem = filename
     .replace(/\.pdf$/i, "")
@@ -95,11 +99,6 @@ function titleFromFilename(filename: string): string {
     .trim();
   const metadataStart = stem.search(/[（(]/);
   return (metadataStart >= 0 ? stem.slice(0, metadataStart) : stem).trim() || "未命名书籍";
-}
-
-function isVerticalTextItem(item: { dir: string; transform: number[] }): boolean {
-  const [a, b, c, d] = item.transform;
-  return item.dir === "ttb" || (Math.abs(b) > Math.abs(a) && Math.abs(c) > Math.abs(d) && b < 0);
 }
 
 function detectLanguage(text: string, declared: string | null): string | null {
@@ -159,90 +158,726 @@ export async function renderPdfPage(
   return { ...rendered, blob };
 }
 
+export interface PageImageInfo {
+  hasImage: boolean;
+  sourceDpi: number | null;
+  imageAreaRatio: number;
+  textAreaRatio: number;
+  vectorAreaRatio: number;
+  textImageOverlapRatio: number;
+  replacementRatio: number;
+  figures: PdfFigureRegion[];
+  regions: PdfRegionProfile[];
+}
+
+export interface EmbeddedPageImage {
+  box: { x: number; y: number; width: number; height: number };
+  canvas: HTMLCanvasElement;
+  hash: string;
+  placement: {
+    matrix: [number, number, number, number, number, number];
+    pageWidth: number;
+    pageHeight: number;
+  };
+}
+
+interface PdfImageObject {
+  width: number;
+  height: number;
+  kind: number;
+  data: Uint8Array | Uint8ClampedArray;
+}
+
+type Point = [number, number];
+type Quad = [Point, Point, Point, Point];
+type Transform = [number, number, number, number, number, number];
+type PdfTextItem = Extract<TextContent["items"][number], { str: string }>;
+type ImageObjectInfo = Pick<PdfImageObject, "width" | "height">;
+type PageImageViewport = Pick<ReturnType<PDFPageProxy["getViewport"]>, "width" | "height" | "transform">;
+
+interface PaintedImage {
+  normalizedQuad: Quad;
+  box: PdfFigureRegion["box"];
+  sourceDpi: number | null;
+}
+
+const IDENTITY_TRANSFORM: Transform = [1, 0, 0, 1, 0, 0];
+const UNIT_BOUNDS = [0, 1, 0, 1] as const;
+const AREA_SCANLINES = 512;
+const MAX_ANALYSIS_TEXT = 120_000;
+
+function clamp(value: number, min = 0, max = 1): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+function transformPoint(transform: ArrayLike<number>, x: number, y: number): Point {
+  return [
+    transform[0] * x + transform[2] * y + transform[4],
+    transform[1] * x + transform[3] * y + transform[5],
+  ];
+}
+
+function unitQuad(transform: ArrayLike<number>): Quad {
+  return [
+    transformPoint(transform, 0, 0),
+    transformPoint(transform, 1, 0),
+    transformPoint(transform, 1, 1),
+    transformPoint(transform, 0, 1),
+  ];
+}
+
+function quadBox(quad: Quad, viewport: PageImageViewport): PdfFigureRegion["box"] {
+  const points = quad.map(([x, y]) => transformPoint(viewport.transform, x, y));
+  const xs = points.map((point) => point[0]);
+  const ys = points.map((point) => point[1]);
+  return {
+    x: clamp(Math.min(...xs) / viewport.width),
+    y: clamp(Math.min(...ys) / viewport.height),
+    width: clamp((Math.max(...xs) - Math.min(...xs)) / viewport.width),
+    height: clamp((Math.max(...ys) - Math.min(...ys)) / viewport.height),
+  };
+}
+
+function normalizeQuad(quad: Quad, viewport: PageImageViewport): Quad {
+  return quad.map(([x, y]) => {
+    const point = transformPoint(viewport.transform, x, y);
+    return [clamp(point[0] / viewport.width), clamp(point[1] / viewport.height)];
+  }) as Quad;
+}
+
+function clipPolygon(poly: Point[], axis: 0 | 1, boundary: number, keepGreater: boolean): Point[] {
+  const result: Point[] = [];
+  for (let index = 0; index < poly.length; index += 1) {
+    const current = poly[index];
+    const previous = poly[(index + poly.length - 1) % poly.length];
+    const currentInside = keepGreater ? current[axis] >= boundary : current[axis] <= boundary;
+    const previousInside = keepGreater ? previous[axis] >= boundary : previous[axis] <= boundary;
+    if (currentInside !== previousInside) {
+      const ratio = (boundary - previous[axis]) / (current[axis] - previous[axis]);
+      result.push([
+        previous[0] + (current[0] - previous[0]) * ratio,
+        previous[1] + (current[1] - previous[1]) * ratio,
+      ]);
+    }
+    if (currentInside) result.push(current);
+  }
+  return result;
+}
+
+// Scanline union counts overlapping paints once and retains shear geometry.
+export function polygonUnionArea(
+  quads: Quad[],
+  resolution = AREA_SCANLINES,
+  bounds: readonly [number, number, number, number] | null = null,
+): number {
+  const polygons = quads.map((quad) => {
+    let polygon: Point[] = quad;
+    if (bounds) {
+      const [left, right, top, bottom] = bounds;
+      for (const [axis, boundary, greater] of [[0, left, true], [0, right, false], [1, top, true], [1, bottom, false]] as const) {
+        polygon = clipPolygon(polygon, axis, boundary, greater);
+      }
+    }
+    return polygon;
+  }).filter((polygon) => polygon.length >= 3);
+  let area = 0;
+  for (let row = 0; row < resolution; row += 1) {
+    const y = (row + 0.5) / resolution;
+    const spans: Array<[number, number]> = [];
+    for (const polygon of polygons) {
+      const intersections: number[] = [];
+      for (let index = 0; index < polygon.length; index += 1) {
+        const first = polygon[index];
+        const second = polygon[(index + 1) % polygon.length];
+        if ((first[1] <= y && second[1] > y) || (second[1] <= y && first[1] > y)) {
+          intersections.push(first[0] + (y - first[1]) * (second[0] - first[0]) / (second[1] - first[1]));
+        }
+      }
+      intersections.sort((a, b) => a - b);
+      for (let index = 0; index + 1 < intersections.length; index += 2) {
+        spans.push([intersections[index], intersections[index + 1]]);
+      }
+    }
+    spans.sort((a, b) => a[0] - b[0]);
+    let start: number | null = null;
+    let end = 0;
+    for (const span of spans) {
+      if (start === null) {
+        start = span[0];
+        end = span[1];
+      } else if (span[0] <= end) end = Math.max(end, span[1]);
+      else {
+        area += Math.max(0, end - start);
+        start = span[0];
+        end = span[1];
+      }
+    }
+    if (start !== null) area += Math.max(0, end - start);
+  }
+  return area / resolution;
+}
+
+function boxArea(box: PdfFigureRegion["box"]): number {
+  return box.width * box.height;
+}
+
+function intersectionArea(first: PdfFigureRegion["box"], second: PdfFigureRegion["box"]): number {
+  return Math.max(0, Math.min(first.x + first.width, second.x + second.width) - Math.max(first.x, second.x))
+    * Math.max(0, Math.min(first.y + first.height, second.y + second.height) - Math.max(first.y, second.y));
+}
+
+function unionBox(boxes: PdfFigureRegion["box"][]): PdfFigureRegion["box"] {
+  if (!boxes.length) return { x: 0, y: 0, width: 0, height: 0 };
+  const left = Math.min(...boxes.map((box) => box.x));
+  const top = Math.min(...boxes.map((box) => box.y));
+  const right = Math.max(...boxes.map((box) => box.x + box.width));
+  const bottom = Math.max(...boxes.map((box) => box.y + box.height));
+  return { x: left, y: top, width: right - left, height: bottom - top };
+}
+
+function nativeTextItem(item: PdfTextItem, fontName = item.fontName): NativeTextItem {
+  return {
+    text: item.str,
+    x: item.transform[4] ?? 0,
+    y: item.transform[5] ?? 0,
+    width: item.width,
+    height: item.height,
+    transform: item.transform as NativeTextItem["transform"],
+    dir: item.dir,
+    hasEOL: item.hasEOL,
+    fontName,
+  };
+}
+
+export function textItemGeometry(
+  item: Pick<PdfTextItem, "transform" | "width" | "height" | "dir">,
+  viewport: PageImageViewport,
+  pageWidth = viewport.width,
+  pageHeight = viewport.height,
+): { corners: Quad; box: PdfFigureRegion["box"] } {
+  const geometry = textItemGeometryAlgorithm(nativeTextItem(item as PdfTextItem), pageWidth, pageHeight);
+  const corners = geometry.corners as Quad;
+  return { corners, box: quadBox(corners, viewport) };
+}
+
+function getImageObject(page: PDFPageProxy, id: string): Promise<ImageObjectInfo | null> {
+  return new Promise((resolve) => {
+    try {
+      page.objs.get(id, (image: ImageObjectInfo | null) => resolve(image ?? null), () => resolve(null));
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+function placedImageDpi(image: ImageObjectInfo | null, transform: Transform): number | null {
+  if (!image || image.width <= 0 || image.height <= 0) return null;
+  const horizontalScale = Math.hypot(transform[0], transform[1]);
+  const verticalScale = Math.hypot(transform[2], transform[3]);
+  if (horizontalScale <= 0 || verticalScale <= 0) return null;
+  return Math.round(Math.min(image.width * 72 / horizontalScale, image.height * 72 / verticalScale));
+}
+
+function vectorQuads(operators: Awaited<ReturnType<PDFPageProxy["getOperatorList"]>>): Quad[] {
+  const quads: Quad[] = [];
+  let transform = IDENTITY_TRANSFORM;
+  const stack: Transform[] = [];
+  for (let index = 0; index < operators.fnArray.length; index += 1) {
+    const operation = operators.fnArray[index];
+    const args = operators.argsArray[index];
+    if (operation === OPS.save) stack.push(transform);
+    else if (operation === OPS.restore) transform = stack.pop() ?? IDENTITY_TRANSFORM;
+    else if (operation === OPS.transform && args.length >= 6) transform = multiplyTransform(transform, args.slice(0, 6));
+    else if (operation === OPS.rectangle && args.length >= 4) {
+      const [x, y, width, height] = args;
+      quads.push([
+        transformPoint(transform, x, y), transformPoint(transform, x + width, y),
+        transformPoint(transform, x + width, y + height), transformPoint(transform, x, y + height),
+      ]);
+    } else if (operation === OPS.constructPath) {
+      // PDF.js stores path coordinates in a typed buffer. Its optimizer may
+      // already have folded a preceding transform into these coordinates.
+      const values = args[1]?.[0] as ArrayLike<number> | undefined;
+      if (!values) continue;
+      const points: Point[] = [];
+      for (let offset = 0; offset < values.length;) {
+        const pathOperation = values[offset];
+        if ((pathOperation === 0 || pathOperation === 1) && offset + 2 < values.length) {
+          points.push([values[offset + 1], values[offset + 2]]);
+          offset += 3;
+        } else if (pathOperation === 2 && offset + 6 < values.length) {
+          points.push([values[offset + 5], values[offset + 6]]);
+          offset += 7;
+        } else offset += 1;
+      }
+      if (points.length >= 3) {
+        const xs = points.map((point) => point[0]);
+        const ys = points.map((point) => point[1]);
+        quads.push([[Math.min(...xs), Math.min(...ys)], [Math.max(...xs), Math.min(...ys)], [Math.max(...xs), Math.max(...ys)], [Math.min(...xs), Math.max(...ys)]]);
+      }
+    }
+  }
+  return quads;
+}
+
+function textRegions(lines: PdfLine[], images: PaintedImage[]): PdfRegionProfile[] {
+  if (!lines.length) return [];
+  const boxes = lines.flatMap((line) => line.box ? [line.box] : []);
+  const heights = boxes.map((box) => box.height).sort((a, b) => a - b);
+  const medianHeight = heights[Math.floor(heights.length / 2)] ?? 0.02;
+  const groups: PdfLine[][] = [];
+  for (const line of [...lines].sort((a, b) => (a.box?.y ?? 0) - (b.box?.y ?? 0))) {
+    const box = line.box;
+    if (!box) continue;
+    const target = groups.find((group) => {
+      const region = unionBox(group.flatMap((entry) => entry.box ? [entry.box] : []));
+      const verticalGap = Math.max(0, box.y - region.y - region.height, region.y - box.y - box.height);
+      const horizontalOverlap = Math.min(region.x + region.width, box.x + box.width) - Math.max(region.x, box.x);
+      return verticalGap <= Math.max(0.006, medianHeight * 1.8) && horizontalOverlap >= -Math.max(0.01, medianHeight);
+    });
+    if (target) target.push(line);
+    else groups.push([line]);
+  }
+  return groups.map((group) => {
+    const box = unionBox(group.flatMap((line) => line.box ? [line.box] : []));
+    const text = group.map((line) => line.text).join("\n");
+    const nativeLength = meaningfulLength(text);
+    const nativeQuality = textQuality(text);
+    const imageOverlap = images.reduce((total, image) => total + intersectionArea(box, image.box), 0) / Math.max(0.000001, boxArea(box));
+    return {
+      id: 0,
+      route: nativeLength < 24 || nativeQuality < 0.68 || imageOverlap >= 0.08 ? "ocr" as const : "native" as const,
+      box,
+      nativeLength,
+      nativeQuality,
+      imageAreaRatio: clamp(imageOverlap),
+    };
+  });
+}
+
+export async function inspectPageImages(
+  page: PDFPageProxy,
+  nativeLength: number,
+  textContent?: TextContent,
+  textPage?: PdfTextPage,
+  signal?: AbortSignal,
+): Promise<PageImageInfo> {
+  void nativeLength;
+  try {
+    throwIfAborted(signal);
+    const operators = await abortable(page.getOperatorList(), signal);
+    throwIfAborted(signal);
+    const viewport = page.getViewport({ scale: 1 });
+    const rawViewport = page.getViewport({ scale: 1, rotation: 0 });
+    const images: PaintedImage[] = [];
+    const objectCache = new Map<string, Promise<ImageObjectInfo | null>>();
+    let transform = IDENTITY_TRANSFORM;
+    const stack: Transform[] = [];
+    for (let index = 0; index < operators.fnArray.length; index += 1) {
+      throwIfAborted(signal);
+      const operation = operators.fnArray[index];
+      const args = operators.argsArray[index];
+      if (operation === OPS.save) stack.push(transform);
+      else if (operation === OPS.restore) transform = stack.pop() ?? IDENTITY_TRANSFORM;
+      else if (operation === OPS.transform && args.length >= 6) transform = multiplyTransform(transform, args.slice(0, 6));
+      else if (operation === OPS.paintImageXObject || operation === OPS.paintImageMaskXObject || operation === OPS.paintInlineImageXObject) {
+        let image: ImageObjectInfo | null = null;
+        if (operation === OPS.paintInlineImageXObject) image = args[0] as ImageObjectInfo | null;
+        else {
+          const id = String(args[0]);
+          let pending = objectCache.get(id);
+          if (!pending) {
+            pending = getImageObject(page, id);
+            objectCache.set(id, pending);
+          }
+          image = await pending;
+        }
+        const quad = unitQuad(transform);
+        const box = quadBox(quad, viewport);
+        if (boxArea(box) <= 0) continue;
+        images.push({ normalizedQuad: normalizeQuad(quad, viewport), box, sourceDpi: placedImageDpi(image, transform) });
+      }
+    }
+
+    const content = textContent ?? await abortable(page.getTextContent(), signal);
+    const textItems = content.items.filter((item): item is PdfTextItem => "str" in item && Boolean(item.str.trim()));
+    const geometry = textItems.map((item) => textItemGeometry(item, viewport, rawViewport.width, rawViewport.height));
+    const textAreaRatio = polygonUnionArea(geometry.map((item) => normalizeQuad(item.corners, viewport)), 96, UNIT_BOUNDS);
+    const vectorAreaRatio = polygonUnionArea(
+      vectorQuads(operators)
+        .filter((quad) => {
+          const box = quadBox(quad, viewport);
+          return !(box.width >= 0.65 && box.height >= 0.65 && boxArea(box) >= 0.65);
+        })
+        .map((quad) => normalizeQuad(quad, viewport)),
+      128,
+      UNIT_BOUNDS,
+    );
+    const textImageOverlapArea = geometry.reduce((total, item) => {
+      return total + images.reduce((sum, image) => sum + intersectionArea(item.box, image.box), 0);
+    }, 0);
+    const textBoxArea = geometry.reduce((total, item) => total + boxArea(item.box), 0);
+    const nonWhitespaceLength = textItems.reduce((total, item) => total + item.str.replace(/\s/g, "").length, 0);
+    const replacementRatio = nonWhitespaceLength
+      ? textItems.reduce((total, item) => total + (item.str.match(/\uFFFD/g)?.length ?? 0), 0) / nonWhitespaceLength
+      : 0;
+    const figures: PdfFigureRegion[] = images
+      .filter((image) => !(image.box.width >= 0.65 && image.box.height >= 0.65 && boxArea(image.box) >= 0.65))
+      .map((image) => ({ box: image.box, sourceDpi: image.sourceDpi }));
+    const textRegionProfiles = textRegions(textPage?.lines ?? [], images);
+    const imageRegions: PdfRegionProfile[] = images.map((image) => {
+      const regionTextLength = geometry.reduce((total, item, index) => {
+        return total + (intersectionArea(item.box, image.box) > boxArea(item.box) * 0.2 ? meaningfulLength(textItems[index].str) : 0);
+      }, 0);
+      return {
+        id: 0,
+        route: regionTextLength === 0 ? "ocr" as const : "native" as const,
+        box: image.box,
+        nativeLength: regionTextLength,
+        nativeQuality: regionTextLength ? 0.96 : 0,
+        imageAreaRatio: 1,
+      };
+    });
+    const regions = [...textRegionProfiles, ...imageRegions]
+      .sort((a, b) => a.box.y - b.box.y || a.box.x - b.box.x)
+      .map((region, id) => ({ ...region, id }));
+    const sourceDpis = images.flatMap((image) => image.sourceDpi ? [image.sourceDpi] : []);
+    return {
+      hasImage: images.length > 0,
+      sourceDpi: sourceDpis.length ? Math.max(...sourceDpis) : null,
+      imageAreaRatio: polygonUnionArea(images.map((image) => image.normalizedQuad), AREA_SCANLINES, UNIT_BOUNDS),
+      textAreaRatio,
+      vectorAreaRatio,
+      textImageOverlapRatio: textBoxArea ? clamp(textImageOverlapArea / textBoxArea) : 0,
+      replacementRatio: clamp(replacementRatio),
+      figures,
+      regions,
+    };
+  } catch (error) {
+    throwIfAborted(signal);
+    return emptyPageImageInfo();
+  }
+}
+
+function emptyPageImageInfo(): PageImageInfo {
+  return {
+    hasImage: false, sourceDpi: null, imageAreaRatio: 0, textAreaRatio: 0,
+    vectorAreaRatio: 0, textImageOverlapRatio: 0, replacementRatio: 0, figures: [], regions: [],
+  };
+}
+export function multiplyTransform(left: number[], right: number[]): Transform {
+  const [a, b, c, d, e, f] = left;
+  const [g, h, i, j, k, l] = right;
+  return [
+    a * g + c * h,
+    b * g + d * h,
+    a * i + c * j,
+    b * i + d * j,
+    a * k + c * l + e,
+    b * k + d * l + f,
+  ];
+}
+
+function embeddedImageCanvas(image: PdfImageObject): HTMLCanvasElement | null {
+  const { width, height, kind, data } = image;
+  if (width <= 0 || height <= 0) return null;
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext("2d");
+  if (!context) return null;
+
+  if (kind === 3 && data.length >= width * height * 4) {
+    context.putImageData(new ImageData(new Uint8ClampedArray(data), width, height), 0, 0);
+    return canvas;
+  }
+  if (kind !== 1 && kind !== 2) return null;
+
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  if (kind === 2 && data.length >= width * height * 3) {
+    for (let offset = 0, target = 0; offset < width * height * 3; offset += 3, target += 4) {
+      rgba[target] = data[offset];
+      rgba[target + 1] = data[offset + 1];
+      rgba[target + 2] = data[offset + 2];
+      rgba[target + 3] = 255;
+    }
+  } else if (kind === 1) {
+    const rowBytes = Math.ceil(width / 8);
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        const value = (data[y * rowBytes + Math.floor(x / 8)] ?? 0) & (0x80 >> (x % 8));
+        const target = (y * width + x) * 4;
+        rgba[target] = value ? 0 : 255;
+        rgba[target + 1] = rgba[target];
+        rgba[target + 2] = rgba[target];
+        rgba[target + 3] = 255;
+      }
+    }
+  } else {
+    return null;
+  }
+  context.putImageData(new ImageData(rgba, width, height), 0, 0);
+  return canvas;
+}
+
+export function hashImagePixels(width: number, height: number, data: ArrayLike<number>): string {
+  let hash = 0x811c9dc5;
+  const hashByte = (value: number) => {
+    hash ^= value & 0xff;
+    hash = Math.imul(hash, 0x01000193);
+  };
+  hashByte(width);
+  hashByte(width >> 8);
+  hashByte(height);
+  hashByte(height >> 8);
+  const pixelCount = Math.max(1, Math.floor(data.length / 4));
+  const sampleCount = Math.min(4096, pixelCount);
+  for (let sample = 0; sample < sampleCount; sample += 1) {
+    const pixel = Math.floor(sample * pixelCount / sampleCount);
+    hashByte(data[pixel * 4]);
+    hashByte(data[pixel * 4 + 1] ?? 0);
+    hashByte(data[pixel * 4 + 2] ?? 0);
+    hashByte(data[pixel * 4 + 3] ?? 255);
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0");
+}
+
+export async function extractEmbeddedPageImages(
+  page: PDFPageProxy,
+  signal?: AbortSignal,
+  seenHashes?: Set<string>,
+): Promise<EmbeddedPageImage[]> {
+  const operators = await abortable(page.getOperatorList(), signal);
+  const viewport = page.getViewport({ scale: 1 });
+  const canvases = new Map<string, HTMLCanvasElement>();
+  const hashes = new Map<string, string>();
+  const images: EmbeddedPageImage[] = [];
+  let transform: Transform = IDENTITY_TRANSFORM;
+  const stack: Transform[] = [];
+
+  for (let index = 0; index < operators.fnArray.length; index += 1) {
+    throwIfAborted(signal);
+    const operation = operators.fnArray[index];
+    const args = operators.argsArray[index];
+    if (operation === OPS.save) {
+      stack.push(transform);
+    } else if (operation === OPS.restore) {
+      transform = stack.pop() ?? IDENTITY_TRANSFORM;
+    } else if (operation === OPS.transform && args.length >= 6) {
+      transform = multiplyTransform(transform, args.slice(0, 6));
+    } else if (operation === OPS.paintImageXObject) {
+      const id = String(args[0]);
+      const box = quadBox(unitQuad(transform), viewport);
+      if (boxArea(box) <= 0) continue;
+      let canvas = canvases.get(id);
+      if (!canvas) {
+        const image = await new Promise<PdfImageObject | null>((resolve) => {
+          try {
+            page.objs.get(id, resolve, () => resolve(null));
+          } catch {
+            resolve(null);
+          }
+        });
+        canvas = image ? embeddedImageCanvas(image) ?? undefined : undefined;
+        if (canvas) {
+          canvases.set(id, canvas);
+          const pixels = canvas.getContext("2d", { willReadFrequently: true })?.getImageData(0, 0, canvas.width, canvas.height).data;
+          hashes.set(id, pixels ? hashImagePixels(canvas.width, canvas.height, pixels) : `id:${id}`);
+        }
+      }
+      if (!canvas) continue;
+      const hash = hashes.get(id) ?? `id:${id}`;
+      if (seenHashes?.has(hash)) continue;
+      seenHashes?.add(hash);
+      images.push({
+        canvas,
+        box,
+        hash,
+        placement: {
+          matrix: multiplyTransform(viewport.transform, transform),
+          pageWidth: viewport.width,
+          pageHeight: viewport.height,
+        },
+      });
+    }
+  }
+  return images;
+}
+
+export async function profilePdfPage(
+  page: PDFPageProxy,
+  pageNumber: number,
+  signal?: AbortSignal,
+): Promise<{ textPage: PdfTextPage; profile: PdfPageProfile; language: string | null }> {
+  const content = await abortable(page.getTextContent(), signal);
+  const textPage = await extractPageLines(page, pageNumber, signal, content);
+  throwIfAborted(signal);
+  const text = textPage.lines.map((line) => line.text).join("\n");
+  const nativeLength = meaningfulLength(text);
+  const nativeQuality = textQuality(text);
+  const imageInfo = await inspectPageImages(page, nativeLength, content, textPage, signal);
+  const route = routePage({ nativeLength, nativeQuality, ...imageInfo });
+  return {
+    textPage,
+    language: content.lang ?? null,
+    profile: {
+      pageNumber,
+      route,
+      nativeLength,
+      nativeQuality,
+      ...imageInfo,
+      hasVerticalText: pageHasVerticalText(textPage),
+    },
+  };
+}
+
+function normalizeOutlineTitle(title: string): string {
+  return title.normalize("NFKC").toLocaleLowerCase().replace(/[\s\p{P}\p{S}]+/gu, "");
+}
+
+export async function readPdfOutline(doc: PDFDocumentProxy): Promise<PdfOutlineEntry[]> {
+  let outline: Awaited<ReturnType<PDFDocumentProxy["getOutline"]>>;
+  try {
+    outline = await doc.getOutline();
+  } catch {
+    return [];
+  }
+  const entries: PdfOutlineEntry[] = [];
+  const walk = async (items: NonNullable<typeof outline>, level: number) => {
+    for (const item of items) {
+      let pageNumber: number | null = null;
+      try {
+        const destination = typeof item.dest === "string" ? await doc.getDestination(item.dest) : item.dest;
+        if (destination?.[0]) {
+          const index = await doc.getPageIndex(destination[0] as Parameters<PDFDocumentProxy["getPageIndex"]>[0]);
+          if (index >= 0 && index < doc.numPages) pageNumber = index + 1;
+        }
+      } catch {
+        pageNumber = null;
+      }
+      const title = item.title.trim();
+      if (title && pageNumber) entries.push({ title, page: pageNumber, level });
+      if (item.items?.length) await walk(item.items, level + 1);
+    }
+  };
+  if (outline) await walk(outline, 1);
+  const seen = new Set<string>();
+  return entries.filter((entry) => {
+    const title = normalizeOutlineTitle(entry.title);
+    const key = `${entry.page}\u0000${title}`;
+    if (!title || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+export function applyOutlineHeadings(pages: PdfTextPage[], outline: PdfOutlineEntry[]): PdfTextPage[] {
+  const byPage = new Map<number, PdfOutlineEntry[]>();
+  for (const entry of outline) {
+    const matches = byPage.get(entry.page) ?? [];
+    matches.push(entry);
+    byPage.set(entry.page, matches);
+  }
+  return pages.map((page) => {
+    const entries = byPage.get(page.pageNumber);
+    if (!entries?.length) return page;
+    let changed = false;
+    const lines = page.lines.map((line) => {
+      const normalized = normalizeOutlineTitle(line.text);
+      const entry = entries.find((candidate) => {
+        const title = normalizeOutlineTitle(candidate.title);
+        return normalized === title || (title.length >= 4 && (normalized.startsWith(title) || normalized.endsWith(title)));
+      });
+      if (!entry) return line;
+      changed = true;
+      return { ...line, headingLevel: entry.level, outlineTitle: entry.title };
+    });
+    return changed ? { ...page, lines } : page;
+  });
+}
+
+export function summarizePdfProfiles(pageProfiles: PdfPageProfile[]): {
+  textCoverage: number;
+  imageCoverage: number;
+  kind: PdfKind;
+  hasIllustrations: boolean;
+  hasVerticalText: boolean;
+  totalNativeLength: number;
+  verticalLength: number;
+} {
+  const pageCount = Math.max(1, pageProfiles.length);
+  const textCoverage = pageProfiles.filter((profile) => profile.nativeLength >= 24 || (profile.nativeLength >= 12 && !profile.hasImage)).length / pageCount;
+  const imageCoverage = pageProfiles.filter((profile) => profile.hasImage).length / pageCount;
+  const totalNativeLength = pageProfiles.reduce((total, profile) => total + profile.nativeLength, 0);
+  const verticalLength = pageProfiles.reduce((total, profile) => total + (profile.hasVerticalText ? profile.nativeLength : 0), 0);
+  return {
+    textCoverage,
+    imageCoverage,
+    kind: classifyPdfKind(textCoverage, imageCoverage),
+    hasIllustrations: pageProfiles.some((profile) => profile.figures.length > 0),
+    hasVerticalText: totalNativeLength >= 24 && verticalLength / totalNativeLength >= 0.35,
+    totalNativeLength,
+    verticalLength,
+  };
+}
+
 export async function analyzePdf(
   file: File,
   onProgress?: (message: string) => void,
+  signal?: AbortSignal,
 ): Promise<PdfAnalysis> {
+  throwIfAborted(signal);
   const task = await createPdfTask(file);
   try {
     const doc = await task.promise;
     const pageCount = doc.numPages;
-    const samplePages = Array.from(
-      new Set(
-        [1, 2, 3, 5, 10, Math.ceil(pageCount / 4), Math.ceil(pageCount / 2), Math.ceil((pageCount * 3) / 4), pageCount]
-          .filter((page) => page >= 1 && page <= pageCount),
-      ),
-    );
-
-    let textPages = 0;
-    let imagePages = 0;
+    throwIfAborted(signal);
     let combinedText = "";
-    let verticalTextLength = 0;
-    let sampledTextLength = 0;
+    let lastText = "";
     let declaredLanguage: string | null = null;
     let metadataTitle = "";
     let metadataAuthor = "";
+    const pageProfiles: PdfPageProfile[] = [];
 
+    onProgress?.("正在读取文档元数据");
     try {
-      const metadata = await doc.getMetadata();
+      const metadata = await abortable(doc.getMetadata(), signal);
       const info = metadata.info as { Title?: string; Author?: string } | undefined;
       metadataTitle = info?.Title ?? "";
       metadataAuthor = info?.Author ?? "";
-    } catch {
+    } catch (error) {
+      throwIfAborted(signal);
       // Some valid PDFs expose no document metadata.
+      void error;
     }
 
-    for (const [index, pageNumber] of samplePages.entries()) {
+    for (let pageNumber = 1; pageNumber <= pageCount; pageNumber += 1) {
+      throwIfAborted(signal);
       onProgress?.(`正在检查第 ${pageNumber} / ${pageCount} 页`);
       const page = await doc.getPage(pageNumber);
       try {
-        const content = await page.getTextContent();
-        const textItems = content.items.filter(
-          (item): item is Extract<TextContent["items"][number], { str: string }> => "str" in item,
-        );
-        const text = textItems.map((item) => item.str).join("\n");
-        const textLength = meaningfulLength(text);
-        sampledTextLength += textLength;
-        verticalTextLength += textItems.reduce(
-          (total, item) => total + (isVerticalTextItem(item) ? meaningfulLength(item.str) : 0),
-          0,
-        );
-        let hasImage = false;
-        try {
-          const operators = await page.getOperatorList();
-          hasImage = operators.fnArray.some((operation) =>
-            operation === OPS.paintImageXObject
-            || operation === OPS.paintInlineImageXObject
-            || operation === OPS.paintImageMaskXObject,
-          );
-        } catch {
-          hasImage = false;
+        const { textPage, profile, language } = await profilePdfPage(page, pageNumber, signal);
+        pageProfiles.push(profile);
+        const text = textPage.lines.map((line) => line.text).join("\n");
+        if (combinedText.length < MAX_ANALYSIS_TEXT) {
+          combinedText += `${combinedText ? "\n" : ""}${text}`.slice(0, MAX_ANALYSIS_TEXT - combinedText.length);
         }
-        if (textLength >= 24 || (textLength >= 12 && !hasImage)) textPages += 1;
-        if (hasImage) imagePages += 1;
-        combinedText = `${combinedText}\n${text}`;
-        declaredLanguage ??= content.lang;
+        if (pageNumber === pageCount) lastText = text;
+        declaredLanguage ??= language;
       } finally {
         page.cleanup();
       }
-      if (index < samplePages.length - 1) await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
     }
 
-    const textCoverage = textPages / samplePages.length;
-    const imageCoverage = imagePages / samplePages.length;
-    const kind = classifyPdfKind(textCoverage, imageCoverage);
+    const summary = summarizePdfProfiles(pageProfiles);
+    const { textCoverage, imageCoverage, kind, hasIllustrations } = summary;
+    throwIfAborted(signal);
+    onProgress?.("正在读取PDF书签");
+    const outline = await abortable(readPdfOutline(doc), signal);
+    const sourceDpis = pageProfiles.flatMap((profile) => profile.sourceDpi ? [profile.sourceDpi] : []);
+    const recommendedOcrDpi = chooseOcrDpi(sourceDpis.length ? Math.max(...sourceDpis) : null, 12);
 
-    const lastPage = await doc.getPage(pageCount);
-    let lastText = "";
-    try {
-      const lastContent = await lastPage.getTextContent();
-      lastText = lastContent.items
-        .filter((item): item is Extract<TextContent["items"][number], { str: string }> => "str" in item)
-        .map((item) => item.str)
-        .join("\n");
-    } finally {
-      lastPage.cleanup();
-    }
     const hasTrailingInfoPage =
       meaningfulLength(lastText) > 80 &&
       /document generated by/i.test(lastText) &&
@@ -250,6 +885,8 @@ export async function analyzePdf(
 
     let coverBlob: Blob | null = null;
     try {
+      throwIfAborted(signal);
+      onProgress?.("正在生成封面预览");
       const firstPage = await doc.getPage(1);
       try {
         const cover = await renderPdfPage(firstPage, { targetWidth: 420, quality: 0.84 });
@@ -259,10 +896,13 @@ export async function analyzePdf(
       } finally {
         firstPage.cleanup();
       }
-    } catch {
+    } catch (error) {
+      throwIfAborted(signal);
       coverBlob = null;
+      void error;
     }
 
+    throwIfAborted(signal);
     return {
       title: metadataTitle.trim() || titleFromFilename(file.name),
       author: metadataAuthor.trim(),
@@ -274,8 +914,12 @@ export async function analyzePdf(
       detectedLanguage: kind === "scanned" && /[\u3400-\u9fff]/.test(file.name)
         ? "zh-CN"
         : detectLanguage(combinedText || file.name, declaredLanguage),
-      hasVerticalText: sampledTextLength >= 24 && verticalTextLength / sampledTextLength >= 0.35,
+      hasVerticalText: summary.hasVerticalText,
       hasTrailingInfoPage,
+      hasIllustrations,
+      recommendedOcrDpi,
+      pageProfiles,
+      outline,
       coverBlob,
     };
   } finally {
@@ -283,141 +927,103 @@ export async function analyzePdf(
   }
 }
 
-function appendText(previous: string, next: string): string {
-  if (!previous) return next;
-  if (/\s$/.test(previous) || /^\s/.test(next)) return previous + next;
-  if (/[\u3400-\u9fff\u3040-\u30ff가-힣]$/.test(previous)) return previous + next;
-  if (/[A-Za-z0-9,.;:!?]$/.test(previous) && /^[A-Za-z0-9]/.test(next)) return `${previous} ${next}`;
-  return previous + next;
+function lineGeometry(
+  line: AlgorithmLine,
+  geometries: Array<{ item: PdfTextItem; corners: Quad }>,
+  viewport: PageImageViewport,
+  rawViewport: PageImageViewport,
+): { corners: Quad; box: PdfFigureRegion["box"] } {
+  const box = line.box;
+  const tolerance = Math.max(0.002, line.fontSize / rawViewport.height * 0.6);
+  const matching = geometries.filter(({ item, corners }) => {
+    if (Boolean(isVerticalTextItem(item)) !== (line.writingMode === "vertical")) return false;
+    const itemBox = quadBox(corners, rawViewport);
+    const centerX = itemBox.x + itemBox.width / 2;
+    const centerY = itemBox.y + itemBox.height / 2;
+    return box && centerX >= box.x - tolerance && centerX <= box.x + box.width + tolerance
+      && centerY >= box.y - tolerance && centerY <= box.y + box.height + tolerance;
+  });
+  if (matching.length) {
+    const corners = matching.flatMap((entry) => entry.corners);
+    // A line may contain many text items; its box is the bounds of all corners.
+    const xs = corners.map((point) => point[0]);
+    const ys = corners.map((point) => point[1]);
+    const quad: Quad = [[Math.min(...xs), Math.min(...ys)], [Math.max(...xs), Math.min(...ys)], [Math.max(...xs), Math.max(...ys)], [Math.min(...xs), Math.max(...ys)]];
+    return { corners: quad, box: quadBox(quad, viewport) };
+  }
+  const fallback = box ?? {
+    x: clamp(line.x / rawViewport.width),
+    y: clamp(1 - (line.y + line.fontSize) / rawViewport.height),
+    width: clamp(line.width / rawViewport.width),
+    height: clamp(line.fontSize / rawViewport.height),
+  };
+  const left = fallback.x * rawViewport.width;
+  const right = (fallback.x + fallback.width) * rawViewport.width;
+  const top = (1 - fallback.y - fallback.height) * rawViewport.height;
+  const bottom = (1 - fallback.y) * rawViewport.height;
+  const corners: Quad = [[left, bottom], [right, bottom], [right, top], [left, top]];
+  return { corners, box: quadBox(corners, viewport) };
 }
 
-type RawPdfLine = Omit<PdfLine, "gapAfter"> & { hasEOL: boolean; rawHeight: number };
-
-export async function extractPageLines(page: PDFPageProxy, pageNumber: number): Promise<PdfTextPage> {
-  const content = await page.getTextContent();
+export async function extractPageLines(
+  page: PDFPageProxy,
+  pageNumber: number,
+  signal?: AbortSignal,
+  existingContent?: TextContent,
+): Promise<PdfTextPage> {
+  const content = existingContent ?? await abortable(page.getTextContent(), signal);
   const viewport = page.getViewport({ scale: 1 });
-  const rawLines: RawPdfLine[] = [];
-  const verticalItems: RawPdfLine[] = [];
-  let current: RawPdfLine | null = null;
-
-  for (const item of content.items) {
-    if (!("str" in item)) continue;
-    const text = item.str.replace(/[\u0000]/g, "").trimEnd();
-    if (!text.trim()) continue;
-
-    const vertical = isVerticalTextItem(item);
-    const fontSize = Math.max(1, vertical ? item.height : Math.hypot(item.transform[2] ?? 0, item.transform[3] ?? 0));
-    const x = item.transform[4] ?? 0;
-    const y = item.transform[5] ?? 0;
-    const fontFamily = content.styles[item.fontName]?.fontFamily ?? item.fontName;
-    const bold = /bold|black|heavy|semibold/i.test(fontFamily);
-    if (vertical) {
-      verticalItems.push({
-        text: text.trimStart(), x, y, width: Math.max(item.width, fontSize), fontSize, fontFamily, bold,
-        hasEOL: item.hasEOL, rawHeight: item.dir === "ttb" ? Math.max(item.height, fontSize) : Math.max(item.width, fontSize), source: "native", writingMode: "vertical",
-      });
-      current = null;
-      continue;
-    }
-
-    const sameLine =
-      current &&
-      current.writingMode !== "vertical" &&
-      !current.hasEOL &&
-      Math.abs(current.y - y) < Math.max(1.5, fontSize * 0.45);
-
-    if (sameLine && current) {
-      current.text = appendText(current.text, text.trimStart());
-      current.width += item.width;
-      current.rawHeight = Math.max(current.rawHeight, item.height);
-      current.fontSize = Math.max(current.fontSize, fontSize);
-      current.bold ||= bold;
-    } else {
-      current = {
-        text: text.trimStart(), x, y, width: item.width, fontSize, fontFamily, bold,
-        hasEOL: item.hasEOL, rawHeight: Math.max(item.height, fontSize), source: "native", writingMode: "horizontal",
-      };
-      rawLines.push(current);
-    }
-  }
-
-  const columns: RawPdfLine[][] = [];
-  for (const item of verticalItems.sort((a, b) => b.x - a.x || b.y - a.y)) {
-    const column = columns.find((entries) => Math.abs(entries[0].x - item.x) <= Math.max(2, item.fontSize * 0.6));
-    if (column) column.push(item);
-    else columns.push([item]);
-  }
-  for (const [columnIndex, column] of columns.entries()) {
-    column.sort((a, b) => b.y - a.y || a.x - b.x);
-    const fontSize = Math.max(...column.map((line) => line.fontSize));
-    rawLines.push({
-      text: column.map((line) => line.text).join(""),
-      x: column.reduce((sum, line) => sum + line.x, 0) / column.length,
-      y: Math.max(...column.map((line) => line.y)),
-      width: fontSize,
-      fontSize,
-      fontFamily: column[0].fontFamily,
-      bold: column.some((line) => line.bold),
-      hasEOL: true,
-      rawHeight: Math.max(...column.map((line) => line.y + line.rawHeight)) - Math.min(...column.map((line) => line.y)),
-      source: "native",
-      writingMode: "vertical",
-      verticalColumn: columnIndex,
-    });
-  }
-
-  const lines = rawLines.map((line, index): PdfLine => {
-    const next = rawLines[index + 1];
-    const lineWidth = line.writingMode === "vertical" ? line.fontSize : Math.max(line.width, line.fontSize * 0.5);
-    const boxHeight = line.rawHeight || line.fontSize * 1.1;
+  const textViewport = page.getViewport({ scale: 1, rotation: 0 });
+  const items: NativeTextItem[] = content.items.flatMap((item) => {
+    if (!("str" in item)) return [];
+    const native = nativeTextItem(item, content.styles[item.fontName]?.fontFamily ?? item.fontName);
+    native.text = item.str.replace(/[\u0000]/g, "").trim();
+    return [native];
+  });
+  const geometries = content.items.flatMap((item): Array<{ item: PdfTextItem; corners: Quad }> => {
+    if (!("str" in item) || !item.str.trim()) return [];
+    return [{ item, corners: textItemGeometry(item, textViewport).corners }];
+  });
+  const nativeLines = nativeLinesFromItems(items, textViewport.width, textViewport.height, pageNumber);
+  const ordered = orderLinesGeometrically(nativeLines, textViewport.width, textViewport.height);
+  const lines: PdfLine[] = withLineGaps(ordered).map((line) => {
+    const geometry = lineGeometry(line, geometries, viewport, textViewport);
+    const anchor = transformPoint(viewport.transform, line.x, line.y);
     return {
       text: line.text,
-      x: line.x,
-      y: line.y,
+      x: anchor[0],
+      y: anchor[1],
       width: line.width,
       fontSize: line.fontSize,
-      fontFamily: line.fontFamily,
-      bold: line.bold,
-      gapAfter: next ? Math.max(0, line.y - next.y - line.fontSize) : 0,
+      fontFamily: line.fontFamily ?? "sans-serif",
+      bold: Boolean(line.bold),
+      gapAfter: line.gapAfter ?? 0,
       source: line.source,
       writingMode: line.writingMode,
       verticalColumn: line.verticalColumn,
-      box: {
-        x: Math.min(1, Math.max(0, line.x / viewport.width)),
-        y: line.writingMode === "vertical"
-          ? Math.min(1, Math.max(0, 1 - line.y / viewport.height))
-          : Math.min(1, Math.max(0, 1 - (line.y + boxHeight) / viewport.height)),
-        width: Math.min(1, lineWidth / viewport.width),
-        height: Math.min(1, boxHeight / viewport.height),
-      },
+      box: geometry.box,
+      pageNumber: line.pageNumber,
+      angle: ((line.angle ?? 0) + viewport.rotation + 540) % 360 - 180,
     };
   });
-
   const verticalLength = lines
     .filter((line) => line.writingMode === "vertical")
     .reduce((total, line) => total + meaningfulLength(line.text), 0);
   const totalLength = lines.reduce((total, line) => total + meaningfulLength(line.text), 0);
-  const hasVerticalText = columns.length > 0 && verticalLength >= Math.max(4, totalLength * 0.5);
-  if (hasVerticalText) {
-    const verticalTop = Math.max(...lines.filter((line) => line.writingMode === "vertical").map((line) => line.y), 0);
-    const horizontal = lines.filter((line) => line.writingMode !== "vertical");
-    const leading = horizontal.filter((line) => line.y >= verticalTop - line.fontSize).sort((a, b) => b.y - a.y);
-    const trailing = horizontal.filter((line) => line.y < verticalTop - line.fontSize).sort((a, b) => b.y - a.y);
-    lines.splice(0, lines.length, ...leading, ...lines.filter((line) => line.writingMode === "vertical"), ...trailing);
-  }
   return {
     pageNumber,
     width: viewport.width,
     height: viewport.height,
     lines,
-    hasVerticalText,
+    hasVerticalText: verticalLength >= Math.max(4, totalLength * 0.45),
   };
 }
 
 export function pageHasVerticalText(page: PdfTextPage): boolean {
   if (page.hasVerticalText) return true;
-  const vertical = page.lines.filter((line) => line.writingMode === "vertical");
-  const verticalLength = vertical.reduce((total, line) => total + meaningfulLength(line.text), 0);
+  const verticalLength = page.lines
+    .filter((line) => line.writingMode === "vertical")
+    .reduce((total, line) => total + meaningfulLength(line.text), 0);
   const totalLength = page.lines.reduce((total, line) => total + meaningfulLength(line.text), 0);
   return verticalLength >= 4 && verticalLength >= totalLength * 0.45;
 }
@@ -455,20 +1061,19 @@ export async function extractTextPages(
   for (let pageNumber = 1; pageNumber <= doc.numPages; pageNumber += 1) {
     throwIfAborted(signal);
     const page = await doc.getPage(pageNumber);
-    pages.push(await extractPageLines(page, pageNumber));
-    page.cleanup();
+    try {
+      pages.push(await extractPageLines(page, pageNumber, signal));
+    } finally {
+      page.cleanup();
+    }
     onPage(pageNumber, doc.numPages);
   }
   return pages;
 }
 
 export function isChapterHeading(line: PdfLine, bodySize: number): boolean {
-  const text = line.text.trim();
-  if (!text || text.length > 90) return false;
-  if (line.layoutTitle) return true;
-  const explicit =
-    /^(第\s*[0-9零〇一二三四五六七八九十百千万两]+\s*[章节卷部篇集]|chapter\s+([0-9]+|[ivxlcdm]+|one|two|three|four|five|six|seven|eight|nine|ten)\b|contents?\b|序言|序\s*$|前言|引言|楔子|尾声|后记|参考文献|索引)/i.test(text);
-  return explicit || (text.length <= 45 && (line.fontSize >= bodySize * 1.28 || line.bold));
+  if (line.headingLevel !== undefined) return line.headingLevel > 0;
+  return isHeadingLineAlgorithm(line, bodySize);
 }
 
 export function bodyFontSize(pages: PdfTextPage[]): number {
@@ -487,29 +1092,5 @@ export function bodyFontSize(pages: PdfTextPage[]): number {
 }
 
 export function linesToParagraphs(lines: PdfLine[], bodySize: number): string[] {
-  const paragraphs: string[] = [];
-  let buffer = "";
-
-  const flush = () => {
-    const value = buffer.trim();
-    if (value) paragraphs.push(value);
-    buffer = "";
-  };
-
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index];
-    const text = line.text.trim();
-    if (!text) continue;
-    const previous = lines[index - 1];
-    const pageBreak = previous && previous.gapAfter > bodySize * 5;
-    const indented = line.x > (previous?.x ?? 0) + bodySize * 0.8;
-    const paragraphGap = line.gapAfter > bodySize * 0.55;
-    const sentenceBreak = buffer && /[。！？!?…]["'”’）)]?$/.test(buffer);
-
-    if (buffer && (pageBreak || indented || (paragraphGap && sentenceBreak))) flush();
-    buffer = appendText(buffer, text);
-    if (paragraphGap && sentenceBreak) flush();
-  }
-  flush();
-  return paragraphs;
+  return linesToParagraphsAlgorithm(lines, bodySize);
 }

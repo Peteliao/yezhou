@@ -3,6 +3,13 @@ import type { PSM } from "tesseract.js";
 import type { ConversionSettings } from "../types";
 import { abortable, meaningfulLength, throwIfAborted, type PdfLine } from "./pdf";
 import {
+  classifyTextOrientation,
+  minimumAreaRectangle,
+  mergeNativeAndOcrLines as mergeNativeAndOcrLinesAlgorithm,
+  orderLinesGeometrically,
+  textSimilarity,
+} from "./algorithms";
+import {
   PADDLE_MODEL_CACHE,
   getOcrModelPackage,
   modelAssetUrl,
@@ -16,14 +23,48 @@ export interface OcrModelProgress {
   cached: boolean;
 }
 
+export interface OcrRunMetrics {
+  totalMs: number;
+  detMs?: number;
+  recMs?: number;
+  detectedBoxes?: number;
+  recognizedCount?: number;
+  averageConfidence?: number;
+  backend?: string;
+}
+
 export interface PageOcrEngine {
   label: string;
-  recognize: (canvas: HTMLCanvasElement, pageWidth: number, pageHeight: number, signal?: AbortSignal) => Promise<PdfLine[]>;
+  lastMetrics?: OcrRunMetrics;
+  recognize: (canvas: HTMLCanvasElement, pageWidth: number, pageHeight: number, signal?: AbortSignal, pageNumber?: number) => Promise<PdfLine[]>;
   dispose: () => Promise<void>;
   forceDispose?: () => void | Promise<void>;
 }
 
 type PaddleOcrInstance = Awaited<ReturnType<typeof PaddleOCR.create>>;
+
+const WARM_OCR_TTL_MS = 5 * 60_000;
+let warmedOcrEngine: { key: string; engine: PageOcrEngine; expiresAt: number } | null = null;
+
+function ocrEngineKey(settings: ConversionSettings): string {
+  return `${settings.ocrModel}\u0000${settings.ocrLanguage}`;
+}
+
+export async function disposeWarmedOcrEngine(): Promise<void> {
+  const warmed = warmedOcrEngine;
+  warmedOcrEngine = null;
+  if (warmed) await disposeOcrEngine(warmed.engine);
+}
+
+export async function prewarmPaddleOcrEngine(
+  settings: ConversionSettings,
+  onProgress: (progress: OcrModelProgress) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  await disposeWarmedOcrEngine();
+  const engine = await createPaddleOcrEngine(settings, onProgress, signal);
+  warmedOcrEngine = { key: ocrEngineKey(settings), engine, expiresAt: Date.now() + WARM_OCR_TTL_MS };
+}
 
 function createCachedModelFetch(
   onProgress: (progress: OcrModelProgress) => void,
@@ -146,7 +187,7 @@ export async function createPaddleOcr(
         fetch: modelFetch,
         textDetectionBatchSize: 1,
         textRecognitionBatchSize: 6,
-        textDetLimitSideLen: 1600,
+        textDetLimitSideLen: 2600,
         textDetLimitType: "max" as const,
       }
     : {
@@ -160,7 +201,7 @@ export async function createPaddleOcr(
         fetch: modelFetch,
         textDetectionBatchSize: 1,
         textRecognitionBatchSize: 6,
-        textDetLimitSideLen: 1600,
+        textDetLimitSideLen: 2600,
         textDetLimitType: "max" as const,
       };
   let ocr: PaddleOcrInstance | null = null;
@@ -174,21 +215,20 @@ export async function createPaddleOcr(
   }
 }
 
-function ocrResultToLines(result: OcrResult, pageWidth: number, pageHeight: number): PdfLine[] {
+function ocrResultToLines(result: OcrResult, pageWidth: number, pageHeight: number, pageNumber?: number): PdfLine[] {
   const scaleX = pageWidth / Math.max(1, result.image.width);
   const scaleY = pageHeight / Math.max(1, result.image.height);
   const lines: PdfLine[] = result.items.flatMap((item) => {
     const text = item.text.trim();
     if (!text || meaningfulLength(text) === 0 || item.poly.length < 4) return [];
-    const xs = item.poly.map((point) => point[0]);
-    const ys = item.poly.map((point) => point[1]);
-    const left = Math.min(...xs) * scaleX;
-    const top = Math.min(...ys) * scaleY;
-    const width = (Math.max(...xs) - Math.min(...xs)) * scaleX;
-    const height = (Math.max(...ys) - Math.min(...ys)) * scaleY;
+    const rectangle = minimumAreaRectangle(item.poly);
+    const left = rectangle.box.x * scaleX;
+    const top = rectangle.box.y * scaleY;
+    const width = rectangle.box.width * scaleX;
+    const height = rectangle.box.height * scaleY;
     if (width <= 0 || height <= 0) return [];
-    const vertical = height > width * 1.2
-      && /[\u3400-\u9fff\u3040-\u30ff]/.test(text);
+    const orientation = classifyTextOrientation(rectangle.angle, text);
+    const vertical = orientation === 90 || orientation === 270;
     const fontSize = Math.max(6, (vertical ? width : height) * 0.82);
     return [{
       text,
@@ -200,13 +240,16 @@ function ocrResultToLines(result: OcrResult, pageWidth: number, pageHeight: numb
       bold: false,
       gapAfter: 0,
       source: "ocr" as const,
+      confidence: Math.max(0, Math.min(1, item.score)),
       writingMode: vertical ? "vertical" as const : "horizontal" as const,
+      angle: orientation,
       box: {
         x: Math.min(1, Math.max(0, left / pageWidth)),
         y: Math.min(1, Math.max(0, top / pageHeight)),
         width: Math.min(1, width / pageWidth),
         height: Math.min(1, height / pageHeight),
       },
+      pageNumber,
     }];
   });
   const columns: PdfLine[][] = [];
@@ -222,17 +265,73 @@ function ocrResultToLines(result: OcrResult, pageWidth: number, pageHeight: numb
     columns[columnIndex].push(line);
     columnByLine.set(line, columnIndex);
   }
-  return lines
-    .map((line) => {
-      const verticalColumn = columnByLine.get(line);
-      return verticalColumn === undefined ? line : { ...line, verticalColumn };
-    })
-    .sort((a, b) => {
-      if (a.verticalColumn !== undefined && b.verticalColumn !== undefined) {
-        return a.verticalColumn - b.verticalColumn || b.y - a.y || a.x - b.x;
-      }
-      return (a.box?.y ?? 0) - (b.box?.y ?? 0) || a.x - b.x;
+  return orderLinesGeometrically(lines.map((line) => {
+    const verticalColumn = columnByLine.get(line);
+    return verticalColumn === undefined ? line : { ...line, verticalColumn };
+  }), pageWidth, pageHeight);
+}
+
+export function estimateOcrCer(native: PdfLine[], ocr: PdfLine[]): number {
+  if (!native.length || !ocr.length) return 0;
+  let total = 0;
+  let count = 0;
+  for (const nativeLine of native) {
+    const nativeBox = nativeLine.box;
+    const match = ocr.find((line) => {
+      if (!nativeBox || !line.box) return false;
+      const overlapX = Math.max(0, Math.min(nativeBox.x + nativeBox.width, line.box.x + line.box.width) - Math.max(nativeBox.x, line.box.x));
+      const overlapY = Math.max(0, Math.min(nativeBox.y + nativeBox.height, line.box.y + line.box.height) - Math.max(nativeBox.y, line.box.y));
+      return overlapX * overlapY > 0;
     });
+    if (!match) continue;
+    total += 1 - textSimilarity(nativeLine.text, match.text);
+    count += 1;
+  }
+  return count ? Math.min(1, total / count) : 0;
+}
+
+export async function deskewCanvas(canvas: HTMLCanvasElement): Promise<HTMLCanvasElement> {
+  const sample = document.createElement("canvas");
+  sample.width = 256;
+  sample.height = Math.max(1, Math.round(256 * canvas.height / Math.max(1, canvas.width)));
+  const context = sample.getContext("2d", { willReadFrequently: true });
+  if (!context || sample.width < 32 || sample.height < 32) return canvas;
+  context.fillStyle = "#fff";
+  context.fillRect(0, 0, sample.width, sample.height);
+  context.drawImage(canvas, 0, 0, sample.width, sample.height);
+  const pixels = context.getImageData(0, 0, sample.width, sample.height).data;
+  let bestAngle = 0;
+  let bestScore = 0;
+  for (let angle = -5; angle <= 5; angle += 0.5) {
+    const radians = angle * Math.PI / 180;
+    const projection = new Float32Array(sample.height);
+    for (let y = 1; y < sample.height - 1; y += 1) {
+      for (let x = 1; x < sample.width - 1; x += 1) {
+        const offset = (y * sample.width + x) * 4;
+        const darkness = 255 - (pixels[offset] + pixels[offset + 1] + pixels[offset + 2]) / 3;
+        if (darkness < 45) continue;
+        const projected = Math.round(y * Math.cos(radians) - x * Math.sin(radians));
+        if (projected >= 0 && projected < projection.length) projection[projected] += darkness;
+      }
+    }
+    const score = projection.reduce((sum, value) => sum + value * value, 0);
+    if (score > bestScore) {
+      bestScore = score;
+      bestAngle = angle;
+    }
+  }
+  if (Math.abs(bestAngle) < 0.5) return canvas;
+  const corrected = document.createElement("canvas");
+  corrected.width = canvas.width;
+  corrected.height = canvas.height;
+  const output = corrected.getContext("2d");
+  if (!output) return canvas;
+  output.fillStyle = "#fff";
+  output.fillRect(0, 0, corrected.width, corrected.height);
+  output.translate(corrected.width / 2, corrected.height / 2);
+  output.rotate(-bestAngle * Math.PI / 180);
+  output.drawImage(canvas, -canvas.width / 2, -canvas.height / 2);
+  return corrected;
 }
 
 export async function createPaddleOcrEngine(
@@ -240,13 +339,28 @@ export async function createPaddleOcrEngine(
   onProgress: (progress: OcrModelProgress) => void,
   signal?: AbortSignal,
 ): Promise<PageOcrEngine> {
+  const key = ocrEngineKey(settings);
+  if (warmedOcrEngine?.key === key && warmedOcrEngine.expiresAt > Date.now()) {
+    const engine = warmedOcrEngine.engine;
+    warmedOcrEngine = null;
+    return engine;
+  }
+  await disposeWarmedOcrEngine();
   const ocr = await createPaddleOcr(settings, onProgress, signal);
-  return {
+  const engine: PageOcrEngine = {
     label: "飞桨 PaddleOCR",
-    recognize: async (canvas, pageWidth, pageHeight, pageSignal) => {
+    recognize: async (canvas, pageWidth, pageHeight, pageSignal, pageNumber) => {
       const [result] = await abortable(ocr.predict(canvas), pageSignal);
       if (!result) return [];
-      return ocrResultToLines(result, pageWidth, pageHeight);
+      const lines = ocrResultToLines(result, pageWidth, pageHeight, pageNumber);
+      engine.lastMetrics = {
+        ...result.metrics,
+        backend: result.runtime.recProvider,
+        averageConfidence: lines.length
+          ? lines.reduce((total, line) => total + (line.confidence ?? 0), 0) / lines.length
+          : 0,
+      };
+      return lines;
     },
     dispose: async () => {
       await ocr.dispose();
@@ -256,6 +370,7 @@ export async function createPaddleOcrEngine(
       transport?.dispose();
     },
   };
+  return engine;
 }
 
 export async function createTesseractOcrEngine(
@@ -286,24 +401,60 @@ export async function createTesseractOcrEngine(
     await worker.terminate().catch(() => undefined);
     throw error;
   }
-  return {
+  const engine: PageOcrEngine = {
     label: "Tesseract 兼容 OCR",
-    recognize: async (canvas, pageWidth, pageHeight, pageSignal) => {
+    recognize: async (canvas, pageWidth, pageHeight, pageSignal, pageNumber) => {
+      const startedAt = performance.now();
+      await abortable(worker.setParameters({
+        user_defined_dpi: String(Math.max(72, Math.round(canvas.width / Math.max(1, pageWidth) * 72))),
+      }), pageSignal);
       const result = await abortable(worker.recognize(canvas), pageSignal);
-      const values = result.data.text.split(/\n+/).map((line) => line.trim()).filter(Boolean);
-      const fontSize = Math.max(8, Math.min(14, pageHeight / 60));
-      const lineHeight = Math.max(fontSize * 1.25, (pageHeight - fontSize * 2) / Math.max(1, values.length));
-      return values.map((text, index): PdfLine => ({
-        text,
-        x: pageWidth * 0.05,
-        y: pageHeight - fontSize - index * lineHeight,
-        width: pageWidth * 0.9,
-        fontSize,
-        fontFamily: "serif",
-        bold: false,
-        gapAfter: 0,
-        source: "fallback",
+      const scaleX = pageWidth / Math.max(1, canvas.width);
+      const scaleY = pageHeight / Math.max(1, canvas.height);
+      const lines: PdfLine[] = (result.data.blocks ?? []).flatMap((block) => block.paragraphs.flatMap((paragraph) => {
+        const text = paragraph.text.trim();
+        const box = paragraph.bbox;
+        if (!text || box.x1 <= box.x0 || box.y1 <= box.y0) return [];
+        const left = box.x0 * scaleX;
+        const top = box.y0 * scaleY;
+        const width = (box.x1 - box.x0) * scaleX;
+        const height = (box.y1 - box.y0) * scaleY;
+        return [{
+          text,
+          x: left,
+          y: pageHeight - top - height,
+          width,
+          fontSize: Math.max(6, height * 0.82),
+          fontFamily: "serif",
+          bold: false,
+          gapAfter: 0,
+          source: "fallback" as const,
+          confidence: Math.max(0, Math.min(1, paragraph.confidence / 100)),
+          box: {
+            x: Math.min(1, Math.max(0, left / pageWidth)),
+            y: Math.min(1, Math.max(0, top / pageHeight)),
+            width: Math.min(1, width / pageWidth),
+            height: Math.min(1, height / pageHeight),
+          },
+          pageNumber,
+        }];
       }));
+      if (lines.length) {
+        engine.lastMetrics = {
+          totalMs: performance.now() - startedAt,
+          recognizedCount: lines.length,
+          averageConfidence: lines.reduce((total, line) => total + (line.confidence ?? 0), 0) / lines.length,
+          backend: "wasm",
+        };
+        return orderLinesGeometrically(lines, pageWidth, pageHeight);
+      }
+      engine.lastMetrics = {
+        totalMs: performance.now() - startedAt,
+        recognizedCount: 0,
+        averageConfidence: 0,
+        backend: "wasm",
+      };
+      return [];
     },
     dispose: async () => {
       await worker.terminate();
@@ -312,27 +463,16 @@ export async function createTesseractOcrEngine(
       await worker.terminate();
     },
   };
+  return engine;
 }
 
-export function mergeNativeAndOcrLines(native: PdfLine[], ocr: PdfLine[]): PdfLine[] {
-  if (meaningfulLength(native.map((line) => line.text).join("\n")) < 24 || !native.length) return ocr;
-  const merged = [...native];
-  for (const ocrLine of ocr) {
-    const ocrBox = ocrLine.box;
-    if (!ocrBox) continue;
-    const overlaps = native.some((nativeLine) => {
-      const nativeBox = nativeLine.box;
-      if (!nativeBox) return false;
-      const width = Math.max(0, Math.min(ocrBox.x + ocrBox.width, nativeBox.x + nativeBox.width) - Math.max(ocrBox.x, nativeBox.x));
-      const height = Math.max(0, Math.min(ocrBox.y + ocrBox.height, nativeBox.y + nativeBox.height) - Math.max(ocrBox.y, nativeBox.y));
-      const overlap = width * height;
-      const ocrArea = Math.max(0.000001, ocrBox.width * ocrBox.height);
-      const nativeArea = Math.max(0.000001, nativeBox.width * nativeBox.height);
-      return overlap / Math.min(ocrArea, nativeArea) >= 0.2;
-    });
-    if (!overlaps) merged.push(ocrLine);
-  }
-  return merged.sort((a, b) => (b.box?.y ?? 0) - (a.box?.y ?? 0) || a.x - b.x);
+export function mergeNativeAndOcrLines(
+  native: PdfLine[],
+  ocr: PdfLine[],
+  pageWidth = 1,
+  pageHeight = 1,
+): PdfLine[] {
+  return mergeNativeAndOcrLinesAlgorithm(native, ocr, pageWidth, pageHeight) as PdfLine[];
 }
 
 export async function disposeOcrEngine(engine: PageOcrEngine | null): Promise<void> {

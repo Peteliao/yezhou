@@ -1,6 +1,7 @@
 import type { PDFDocumentProxy, PDFPageProxy } from "pdfjs-dist";
 import type { BackendPreference, DocLayoutDetector, DocLayoutProgressEvent, LayoutDetection } from "web-sdk-pp-doclayoutv3";
 import { loadLayoutModel } from "./models";
+import { matchFiguresToCaptions, orderLinesGeometrically, withLineGaps } from "./algorithms";
 import {
   abortable,
   extractPageLines,
@@ -27,8 +28,10 @@ export interface LayoutPageResult {
 }
 
 export type LayoutBlock =
-  | { kind: "text"; readingOrder: number; lines: PdfLine[]; title: boolean }
-  | { kind: "figure"; readingOrder: number; region: LayoutRegion; caption: string };
+  | { kind: "text"; readingOrder: number; region?: LayoutRegion; lines: PdfLine[]; title: boolean }
+  | { kind: "figure"; readingOrder: number; region: LayoutRegion; caption: string }
+  | { kind: "complex"; readingOrder: number; region: LayoutRegion; lines: PdfLine[] }
+  | { kind: "caption"; readingOrder: number; text: string };
 
 export interface LayoutPlan {
   blocks: LayoutBlock[];
@@ -69,6 +72,8 @@ const TEXT_LABELS = new Set([
 const FIGURE_LABELS = new Set(["image", "chart"]);
 const COMPLEX_LABELS = new Set(["table", "formula"]);
 const LAYOUT_INFERENCE_TIMEOUT_MS = 60_000;
+const WARM_LAYOUT_TTL_MS = 5 * 60_000;
+let warmedLayoutDetector: { backend: BackendPreference; detector: DocLayoutDetector; expiresAt: number } | null = null;
 
 function clamp(value: number, min = 0, max = 1): number {
   return Math.min(max, Math.max(min, value));
@@ -102,24 +107,24 @@ function lineBounds(line: PdfLine, page: PdfTextPage) {
     return {
       left: clamp(line.box.x),
       right: clamp(line.box.x + line.box.width),
-      bottom: clamp(1 - line.box.y - line.box.height),
-      top: clamp(1 - line.box.y),
+      top: clamp(line.box.y),
+      bottom: clamp(line.box.y + line.box.height),
     };
   }
   const width = Math.max(line.width, line.fontSize * 0.5);
   return {
     left: clamp(line.x / page.width),
     right: clamp((line.x + width) / page.width),
-    bottom: clamp((line.y - line.fontSize * 0.25) / page.height),
-    top: clamp((line.y + line.fontSize * 0.85) / page.height),
+    top: clamp(1 - (line.y + line.fontSize * 0.85) / page.height),
+    bottom: clamp(1 - (line.y - line.fontSize * 0.25) / page.height),
   };
 }
 
 function overlapRatio(line: PdfLine, region: LayoutRegion, page: PdfTextPage): number {
   const bounds = lineBounds(line, page);
   const width = Math.max(0, Math.min(bounds.right, region.x + region.width) - Math.max(bounds.left, region.x));
-  const height = Math.max(0, Math.min(bounds.top, region.y + region.height) - Math.max(bounds.bottom, region.y));
-  const lineArea = Math.max(0.000001, (bounds.right - bounds.left) * (bounds.top - bounds.bottom));
+  const height = Math.max(0, Math.min(bounds.bottom, region.y + region.height) - Math.max(bounds.top, region.y));
+  const lineArea = Math.max(0.000001, (bounds.right - bounds.left) * (bounds.bottom - bounds.top));
   return (width * height) / lineArea;
 }
 
@@ -152,35 +157,8 @@ function regionArea(region: LayoutRegion): number {
   return region.width * region.height;
 }
 
-function regionOverlapRatio(first: LayoutRegion, second: LayoutRegion): number {
-  const width = Math.max(0, Math.min(first.x + first.width, second.x + second.width) - Math.max(first.x, second.x));
-  const height = Math.max(0, Math.min(first.y + first.height, second.y + second.height) - Math.max(first.y, second.y));
-  return (width * height) / Math.max(0.000001, regionArea(first));
-}
-
-function regionCenterDistance(first: LayoutRegion, second: LayoutRegion): number {
-  return Math.hypot(
-    first.x + first.width / 2 - second.x - second.width / 2,
-    first.y + first.height / 2 - second.y - second.height / 2,
-  );
-}
-
-function sortLinesForReading(lines: PdfLine[]): PdfLine[] {
-  const verticalLines = lines.filter((line) => line.verticalColumn !== undefined);
-  if (!verticalLines.length) return lines.sort((a, b) => b.y - a.y || a.x - b.x);
-
-  const verticalTop = Math.max(...verticalLines.map((line) => line.y));
-  const zone = (line: PdfLine) => line.verticalColumn !== undefined
-    ? 1
-    : line.y >= verticalTop - line.fontSize ? 0 : 2;
-  return lines.sort((a, b) => {
-    const zoneDifference = zone(a) - zone(b);
-    if (zoneDifference) return zoneDifference;
-    if (a.verticalColumn !== undefined && b.verticalColumn !== undefined) {
-      return a.verticalColumn - b.verticalColumn || b.y - a.y || a.x - b.x;
-    }
-    return b.y - a.y || a.x - b.x;
-  });
+function sortLinesForReading(lines: PdfLine[], page: PdfTextPage): PdfLine[] {
+  return withLineGaps(orderLinesGeometrically(lines, page.width, page.height));
 }
 
 export function orderLinesByLayout(page: PdfTextPage, regions: LayoutRegion[]): PdfLine[] {
@@ -227,40 +205,56 @@ export function orderLinesByLayout(page: PdfTextPage, regions: LayoutRegion[]): 
     || (b.y + b.height) - (a.y + a.height)
     || a.x - b.x,
   );
-  const ordered = orderedRegions.flatMap((region) => sortLinesForReading(groups.get(region) ?? []));
+  const ordered = orderedRegions.flatMap((region) => sortLinesForReading(groups.get(region) ?? [], page));
+  return withLineGaps(ordered);
+}
 
-  return ordered.map((line, index) => {
-    const next = ordered[index + 1];
-    return { ...line, gapAfter: next ? Math.max(0, line.y - next.y - line.fontSize) : 0 };
-  });
+function reconcileRegionOrder(regions: LayoutRegion[]): LayoutRegion[] {
+  const prior = [...regions].sort((a, b) => a.readingOrder - b.readingOrder || b.y - a.y || a.x - b.x);
+  let columnInversion = false;
+  for (let index = 1; index < prior.length; index += 1) {
+    const previous = prior[index - 1];
+    const current = prior[index];
+    const verticalOverlap = Math.max(0, Math.min(previous.y + previous.height, current.y + current.height) - Math.max(previous.y, current.y));
+    const horizontalGap = previous.x - (current.x + current.width);
+    if (horizontalGap > 0.015 && verticalOverlap > 0) {
+      columnInversion = true;
+      break;
+    }
+  }
+  if (!columnInversion) return prior;
+  return orderLinesGeometrically(regions.map((region) => ({
+    text: "",
+    x: region.x,
+    y: 1 - region.y - region.height,
+    width: region.width,
+    fontSize: Math.max(0.01, region.height),
+    box: { x: region.x, y: region.y, width: region.width, height: region.height },
+    pageNumber: 1,
+  })), 1, 1).map((line) => regions[regions.findIndex((region) => region.x === line.x && region.y === line.box?.y)]).filter(Boolean);
 }
 
 export function planPageLayout(page: PdfTextPage, regions: LayoutRegion[]): LayoutPlan {
-  if (!page.lines.length && !regions.some((region) => FIGURE_LABELS.has(region.label))) {
+  const visibleRegions = regions.filter((region) => region.score >= 0.4 && regionArea(region) >= 0.004);
+  if (!page.lines.length && !visibleRegions.some((region) => FIGURE_LABELS.has(region.label) || COMPLEX_LABELS.has(region.label))) {
     return { blocks: [], safeToReflow: false, reason: "页面没有可重排内容" };
   }
-  if (!regions.length) {
+  if (!visibleRegions.length) {
     return {
       blocks: page.lines.length ? [{ kind: "text", readingOrder: 1, lines: page.lines, title: false }] : [],
       safeToReflow: page.lines.length > 0,
     };
   }
 
-  const complex = regions.find((region) => COMPLEX_LABELS.has(region.label) && region.score >= 0.45 && regionArea(region) >= 0.008);
-  if (complex) return { blocks: [], safeToReflow: false, reason: "包含表格或公式，保留原版更可靠" };
-
-  const textRegions = regions.filter((region) => TEXT_LABELS.has(region.label) && region.score >= 0.4);
-  const ignoredRegions = regions.filter((region) => IGNORED_LABELS.has(region.label));
-  const figureRegions = regions.filter((region) => FIGURE_LABELS.has(region.label) && region.score >= 0.45 && regionArea(region) >= 0.008);
-  const captionRegions = regions.filter((region) => region.label === "figure_title" && region.score >= 0.4);
-  const oversizedFigure = figureRegions.find((region) => regionArea(region) > 0.65);
-  if (oversizedFigure) return { blocks: [], safeToReflow: false, reason: "插图占页面比例较高，保留原版" };
-  if (figureRegions.some((figure) => textRegions.some((text) => regionOverlapRatio(figure, text) > 0.25))) {
-    return { blocks: [], safeToReflow: false, reason: "文字与插图区域相互重叠，保留原版" };
-  }
-
-  const originalLength = meaningfulLength(page.lines);
+  const complexRegions = visibleRegions.filter((region) => COMPLEX_LABELS.has(region.label));
+  const textRegions = visibleRegions.filter((region) => TEXT_LABELS.has(region.label));
+  const ignoredRegions = visibleRegions.filter((region) => IGNORED_LABELS.has(region.label));
+  const figureRegions = visibleRegions.filter((region) => FIGURE_LABELS.has(region.label));
+  const captionRegions = visibleRegions.filter((region) => region.label === "figure_title");
+  const visualRegions = [...figureRegions, ...complexRegions];
   const ignoredLines = new Set<PdfLine>();
+  const originalLength = meaningfulLength(page.lines);
+
   for (const line of page.lines) {
     const ignored = findRegion(line, ignoredRegions, page);
     if (ignored && ignored.overlap >= 0.2) ignoredLines.add(line);
@@ -269,7 +263,8 @@ export function planPageLayout(page: PdfTextPage, regions: LayoutRegion[]): Layo
   const filterHeaders = retainedLength >= originalLength * 0.55;
   const textGroups = new Map<LayoutRegion, PdfLine[]>();
   const captionGroups = new Map<LayoutRegion, PdfLine[]>();
-  let distantLength = 0;
+  const visualGroups = new Map<LayoutRegion, PdfLine[]>();
+  const unassigned: PdfLine[] = [];
 
   for (const line of page.lines) {
     if (filterHeaders && ignoredLines.has(line)) continue;
@@ -280,48 +275,105 @@ export function planPageLayout(page: PdfTextPage, regions: LayoutRegion[]): Layo
       captionGroups.set(captionMatch.region, group);
       continue;
     }
+    const visualMatch = visualRegions
+      .map((region) => ({ region, overlap: overlapRatio(line, region, page) }))
+      .sort((a, b) => b.overlap - a.overlap)[0];
+    if (visualMatch && visualMatch.overlap >= 0.35) {
+      const group = visualGroups.get(visualMatch.region) ?? [];
+      group.push(line);
+      visualGroups.set(visualMatch.region, group);
+      continue;
+    }
     const match = findRegion(line, textRegions, page);
-    if (!match) {
-      distantLength += line.text.replace(/\s/g, "").length;
-      continue;
+    if (match && (match.overlap >= 0.06 || match.distance <= 0.12)) {
+      const orderedLine = {
+        ...line,
+        layoutTitle: TITLE_LABELS.has(match.region.label) && match.region.score >= 0.45 && line.text.trim().length <= 90,
+      };
+      const group = textGroups.get(match.region) ?? [];
+      group.push(orderedLine);
+      textGroups.set(match.region, group);
+    } else {
+      unassigned.push(line);
     }
-    if (match.overlap < 0.06 && match.distance > 0.12) {
-      distantLength += line.text.replace(/\s/g, "").length;
-      continue;
-    }
-    const orderedLine = {
-      ...line,
-      layoutTitle: TITLE_LABELS.has(match.region.label) && match.region.score >= 0.45 && line.text.trim().length <= 90,
-    };
-    const group = textGroups.get(match.region) ?? [];
-    group.push(orderedLine);
-    textGroups.set(match.region, group);
   }
 
-  const assignedLength = meaningfulLength([...textGroups.values()].flat()) + meaningfulLength([...captionGroups.values()].flat());
-  if (originalLength > 0 && (distantLength > originalLength * 0.2 || assignedLength < originalLength * 0.7)) {
+  if (unassigned.length) {
+    const bounds = unassigned.map((line) => lineBounds(line, page));
+    const left = Math.min(...bounds.map((box) => box.left));
+    const right = Math.max(...bounds.map((box) => box.right));
+    const top = Math.min(...bounds.map((box) => box.top));
+    const bottom = Math.max(...bounds.map((box) => box.bottom));
+    textGroups.set({
+      label: "text",
+      readingOrder: Math.min(...textRegions.map((region) => region.readingOrder), 1),
+      score: 1,
+      x: left,
+      y: top,
+      width: Math.max(0.01, right - left),
+      height: Math.max(0.01, top - bottom),
+    }, sortLinesForReading(unassigned, page));
+  }
+
+  const assignedLength = meaningfulLength([
+    ...textGroups.values(),
+    ...captionGroups.values(),
+    ...visualGroups.values(),
+  ].flat());
+  if (originalLength > 0 && assignedLength < originalLength * 0.7) {
     return { blocks: [], safeToReflow: false, reason: "阅读顺序覆盖不足，保留原版" };
   }
 
   const blocks: LayoutBlock[] = [...textGroups.entries()].map(([region, lines]) => ({
     kind: "text",
     readingOrder: region.readingOrder,
-    lines: sortLinesForReading(lines),
+    region,
+    lines: sortLinesForReading(lines, page),
     title: TITLE_LABELS.has(region.label),
   }));
-  const figureBlocks: LayoutBlock[] = figureRegions.map((region) => {
-    const captions = [...captionGroups.entries()]
-      .map(([captionRegion, lines]) => ({
-        distance: Math.abs(captionRegion.readingOrder - region.readingOrder) + regionCenterDistance(captionRegion, region),
-        text: lines.sort((a, b) => b.y - a.y || a.x - b.x).map((line) => line.text.trim()).join(" "),
-      }))
-      .sort((a, b) => a.distance - b.distance)[0]?.text ?? "";
-    return { kind: "figure", readingOrder: region.readingOrder, region, caption: captions };
+  const captions = [...captionGroups.entries()].map(([captionRegion, lines]) => ({
+    x: captionRegion.x,
+    y: captionRegion.y,
+    width: captionRegion.width,
+    height: captionRegion.height,
+    readingOrder: captionRegion.readingOrder,
+    text: sortLinesForReading(lines, page).map((line) => line.text.trim()).join(" "),
+  }));
+  const captionMatches = matchFiguresToCaptions(figureRegions, captions);
+  const matchedCaptions = new Set<number>();
+  const figureBlocks: LayoutBlock[] = figureRegions.map((region, index) => {
+    const captionIndex = captionMatches.get(index);
+    if (captionIndex !== undefined) matchedCaptions.add(captionIndex);
+    return {
+      kind: "figure",
+      readingOrder: region.readingOrder,
+      region,
+      caption: captionIndex === undefined ? "" : captions[captionIndex].text,
+    };
   });
-  blocks.push(...figureBlocks);
-
+  const complexBlocks: LayoutBlock[] = complexRegions.map((region) => ({
+    kind: "complex",
+    readingOrder: region.readingOrder,
+    region,
+    lines: sortLinesForReading(visualGroups.get(region) ?? [], page),
+  }));
+  const unmatchedCaptions: LayoutBlock[] = captions.flatMap((caption, index) =>
+    matchedCaptions.has(index) ? [] : [{ kind: "caption" as const, readingOrder: caption.readingOrder, text: caption.text }],
+  );
+  blocks.push(...figureBlocks, ...complexBlocks, ...unmatchedCaptions);
   if (!blocks.length) return { blocks: [], safeToReflow: false, reason: "未识别到可重排区域" };
-  blocks.sort((a, b) => a.readingOrder - b.readingOrder || (b.kind === "text" ? 0 : 1));
+
+  const orderedRegions = reconcileRegionOrder(blocks.map((block) => ({
+    label: block.kind,
+    readingOrder: block.readingOrder,
+    score: 1,
+    x: "region" in block && block.region ? block.region.x : 0,
+    y: "region" in block && block.region ? block.region.y : 0,
+    width: "region" in block && block.region ? block.region.width : 0.01,
+    height: "region" in block && block.region ? block.region.height : 0.01,
+  })));
+  const orderByKind = new Map(orderedRegions.map((region, index) => [`${region.label}:${region.readingOrder}`, index]));
+  blocks.sort((a, b) => (orderByKind.get(`${a.kind}:${a.readingOrder}`) ?? a.readingOrder) - (orderByKind.get(`${b.kind}:${b.readingOrder}`) ?? b.readingOrder));
   return { blocks, safeToReflow: true };
 }
 
@@ -346,7 +398,39 @@ function isAbortError(error: unknown): boolean {
     || (typeof error === "object" && error !== null && "code" in error && error.code === "ABORTED");
 }
 
+export async function disposeWarmedLayoutDetector(): Promise<void> {
+  const warmed = warmedLayoutDetector;
+  warmedLayoutDetector = null;
+  if (warmed) await disposeLayoutDetector(warmed.detector);
+}
+
+export async function prewarmLayoutDetector(
+  onProgress: ProgressHandler,
+  totalPages: number,
+  signal?: AbortSignal,
+  backend: BackendPreference = "auto",
+): Promise<void> {
+  await disposeWarmedLayoutDetector();
+  const detector = await initializeLayoutDetector(onProgress, totalPages, signal, backend);
+  warmedLayoutDetector = { backend, detector, expiresAt: Date.now() + WARM_LAYOUT_TTL_MS };
+}
+
 export async function createLayoutDetector(
+  onProgress: ProgressHandler,
+  totalPages: number,
+  signal?: AbortSignal,
+  backend: BackendPreference = "auto",
+): Promise<DocLayoutDetector> {
+  if (warmedLayoutDetector?.backend === backend && warmedLayoutDetector.expiresAt > Date.now()) {
+    const detector = warmedLayoutDetector.detector;
+    warmedLayoutDetector = null;
+    return detector;
+  }
+  await disposeWarmedLayoutDetector();
+  return initializeLayoutDetector(onProgress, totalPages, signal, backend);
+}
+
+async function initializeLayoutDetector(
   onProgress: ProgressHandler,
   totalPages: number,
   signal?: AbortSignal,
@@ -479,13 +563,34 @@ export async function extractLayoutAwareTextPages(
     throwIfAborted(signal);
 
     const pages: PdfTextPage[] = [];
+    const warnings: string[] = [];
+    let consecutiveFailures = 0;
+    let layoutDisabled = false;
     for (let pageNumber = 1; pageNumber <= doc.numPages; pageNumber += 1) {
       throwIfAborted(signal);
       const page = await doc.getPage(pageNumber);
       try {
-        const result = await detectLayoutPage(detector, page, pageNumber, undefined, signal);
-        result.textPage.lines = orderLinesByLayout(result.textPage, result.regions);
-        pages.push(result.textPage);
+        if (layoutDisabled || !detector) {
+          pages.push(await extractPageLines(page, pageNumber));
+        } else {
+          try {
+            const result = await detectLayoutPage(detector, page, pageNumber, undefined, signal);
+            result.textPage.lines = orderLinesByLayout(result.textPage, result.regions);
+            pages.push(result.textPage);
+            consecutiveFailures = 0;
+          } catch (error) {
+            throwIfAborted(signal);
+            if (isAbortError(error)) throw error;
+            consecutiveFailures += 1;
+            pages.push(await extractPageLines(page, pageNumber));
+            if (!warnings.length) warnings.push("部分页面版面分析失败，已逐页降级为基础文字重排。");
+            if (consecutiveFailures >= 3) {
+              layoutDisabled = true;
+              await disposeLayoutDetector(detector);
+              detector = null;
+            }
+          }
+        }
       } finally {
         page.cleanup();
       }
@@ -498,7 +603,7 @@ export async function extractLayoutAwareTextPages(
         message: `正在分析版面与阅读顺序 · ${pageNumber} / ${doc.numPages}`,
       });
     }
-    return { pages, warnings: [] };
+    return { pages, warnings };
   } catch (error) {
     if (signal?.aborted || isAbortError(error)) {
       throw new DOMException("转换已取消", "AbortError");

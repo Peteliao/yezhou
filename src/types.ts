@@ -5,6 +5,45 @@ export type ScriptMode = "keep" | "simplified" | "traditional";
 export type EbookFormat = "epub" | "fb2" | "html" | "txt" | "mobi" | "azw3";
 export type ConversionStage = "idle" | "preparing" | "processing" | "packaging" | "done";
 
+export type PageRoute = "native" | "ocr" | "mixed" | "complex";
+
+export interface PdfFigureRegion {
+  box: { x: number; y: number; width: number; height: number };
+  sourceDpi: number | null;
+}
+
+export interface PdfRegionProfile {
+  id: number;
+  route: Exclude<PageRoute, "mixed" | "complex">;
+  box: { x: number; y: number; width: number; height: number };
+  nativeLength: number;
+  nativeQuality: number;
+  imageAreaRatio: number;
+}
+
+export interface PdfPageProfile {
+  pageNumber: number;
+  route: PageRoute;
+  nativeLength: number;
+  nativeQuality: number;
+  hasImage: boolean;
+  imageAreaRatio: number;
+  textAreaRatio: number;
+  vectorAreaRatio: number;
+  textImageOverlapRatio: number;
+  replacementRatio: number;
+  sourceDpi: number | null;
+  hasVerticalText: boolean;
+  figures: PdfFigureRegion[];
+  regions: PdfRegionProfile[];
+}
+
+export interface PdfOutlineEntry {
+  title: string;
+  page: number;
+  level: number;
+}
+
 export interface PdfAnalysis {
   title: string;
   author: string;
@@ -16,6 +55,10 @@ export interface PdfAnalysis {
   detectedLanguage: string | null;
   hasVerticalText: boolean;
   hasTrailingInfoPage: boolean;
+  hasIllustrations: boolean;
+  recommendedOcrDpi: number;
+  pageProfiles: PdfPageProfile[];
+  outline: PdfOutlineEntry[];
   coverBlob: Blob | null;
 }
 
@@ -50,6 +93,17 @@ export interface TocEntry {
   title: string;
   page: number;
   file: string;
+  level?: number;
+}
+
+export interface ConversionMetrics {
+  ocrPages: number;
+  ocrRegions: number;
+  retriedPages: number;
+  averageOcrConfidence: number;
+  averageOcrMs: number;
+  layoutFallbackPages: number;
+  ocrFallbackPages: number;
 }
 
 export interface ConversionResult {
@@ -61,4 +115,5 @@ export interface ConversionResult {
   format: EbookFormat;
   chapters: TocEntry[];
   warnings: string[];
+  metrics: ConversionMetrics;
 }
