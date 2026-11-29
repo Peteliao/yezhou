@@ -1,0 +1,841 @@
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type DragEvent, type ReactNode } from "react";
+import {
+  AlertTriangle,
+  ArrowRight,
+  ArrowUpRight,
+  BookMarked,
+  BookOpen,
+  BookOpenText,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  CircleHelp,
+  CloudDownload,
+  Database,
+  Download,
+  FileCheck2,
+  FileText,
+  FileUp,
+  FolderDown,
+  HardDrive,
+  Image,
+  Languages,
+  LoaderCircle,
+  LockKeyhole,
+  PackageCheck,
+  RotateCcw,
+  Sailboat,
+  ScanText,
+  Settings2,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+  UploadCloud,
+  X,
+  Zap,
+} from "lucide-react";
+import { analyzePdf } from "./lib/pdf";
+import { convertPdfToEpub } from "./lib/epub";
+import {
+  clearLayoutModelCache,
+  clearPaddleModelCache,
+  getLayoutModelCacheInfo,
+  getPaddleModelCacheInfo,
+  type ModelCacheInfo,
+} from "./lib/models";
+import type {
+  ConversionMode,
+  ConversionProgress,
+  ConversionResult,
+  ConversionSettings,
+  PdfAnalysis,
+} from "./types";
+
+type Phase = "empty" | "analyzing" | "ready" | "converting" | "result";
+type ModelKey = "ocr" | "layout";
+
+const INITIAL_PROGRESS: ConversionProgress = {
+  stage: "idle",
+  percent: 0,
+  currentPage: 0,
+  totalPages: 0,
+  message: "",
+};
+
+const DEFAULT_SETTINGS: ConversionSettings = {
+  title: "",
+  author: "",
+  language: "zh-CN",
+  mode: "auto",
+  dpi: 120,
+  quality: 0.86,
+  layoutAnalysis: false,
+  ocr: false,
+  ocrLanguage: "ch",
+  ocrModel: "tiny",
+  pagesPerSection: 20,
+  includeCover: true,
+  removeTrailingInfo: true,
+};
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function friendlyError(error: unknown): string {
+  if (error instanceof DOMException && error.name === "AbortError") return "操作已取消";
+  if (error instanceof Error) {
+    if (error.name === "PasswordException") return "这个 PDF 已加密，请先移除密码后再转换。";
+    if (error.name === "InvalidPDFException") return "无法读取这个 PDF，文件可能已损坏或格式不完整。";
+    return error.message;
+  }
+  return "操作失败，请重试。";
+}
+
+function Toggle({
+  checked,
+  onChange,
+  disabled = false,
+  label,
+}: {
+  checked: boolean;
+  onChange: (value: boolean) => void;
+  disabled?: boolean;
+  label: string;
+}) {
+  return (
+    <button
+      type="button"
+      className={`toggle ${checked ? "is-on" : ""}`}
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      disabled={disabled}
+      onClick={() => onChange(!checked)}
+    >
+      <span />
+    </button>
+  );
+}
+
+function SettingRow({
+  icon,
+  title,
+  description,
+  children,
+}: {
+  icon: ReactNode;
+  title: string;
+  description?: string;
+  children: ReactNode;
+}) {
+  return (
+    <div className="setting-row">
+      <div className="setting-icon">{icon}</div>
+      <div className="setting-copy">
+        <span className="setting-title">{title}</span>
+        {description && <span className="setting-description">{description}</span>}
+      </div>
+      <div className="setting-control">{children}</div>
+    </div>
+  );
+}
+
+function ModeSelector({ value, onChange, disabled }: { value: ConversionMode; onChange: (value: ConversionMode) => void; disabled: boolean }) {
+  const modes: Array<{ value: ConversionMode; label: string; description: string }> = [
+    { value: "auto", label: "智能", description: "逐页判断" },
+    { value: "reflow", label: "重排", description: "文字优先" },
+    { value: "image", label: "原版", description: "固定版面" },
+  ];
+  return (
+    <div className="mode-selector" role="radiogroup" aria-label="转换模式">
+      {modes.map((mode) => (
+        <button
+          key={mode.value}
+          type="button"
+          role="radio"
+          aria-checked={value === mode.value}
+          className={value === mode.value ? "is-active" : ""}
+          onClick={() => onChange(mode.value)}
+          disabled={disabled}
+        >
+          <span>{mode.label}</span>
+          <small>{mode.description}</small>
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function ModelCard({
+  icon,
+  title,
+  description,
+  size,
+  cache,
+  required,
+  preparing,
+  onPrepare,
+  onClear,
+}: {
+  icon: ReactNode;
+  title: string;
+  description: string;
+  size: string;
+  cache: ModelCacheInfo | null;
+  required: boolean;
+  preparing: boolean;
+  onPrepare: () => void;
+  onClear: () => void;
+}) {
+  const cached = Boolean(cache?.entries);
+  return (
+    <article className={`model-card ${preparing ? "is-preparing" : ""}`}>
+      <div className="model-card-head">
+        <span className="model-icon">{icon}</span>
+        <div className="model-card-title">
+          <div><h3>{title}</h3>{required && <span className="required-badge">当前需要</span>}</div>
+          <p>{description}</p>
+        </div>
+        <span className="model-size">{size}</span>
+      </div>
+      <div className="model-card-foot">
+        <span className={`cache-status ${cached ? "is-cached" : ""}`}>
+          {cached ? <CheckCircle2 size={14} /> : <CloudDownload size={14} />}
+          {cache === null ? "检查缓存中…" : cached ? `已缓存 · ${formatBytes(cache.bytes)}` : cache.supported ? "尚未缓存" : "当前浏览器不支持持久缓存"}
+        </span>
+        <div className="model-card-actions">
+          <button type="button" className="small-button" onClick={onPrepare} disabled={preparing || cached}>
+            {preparing ? <LoaderCircle size={14} className="spin" /> : cached ? <Check size={14} /> : <Download size={14} />}
+            {preparing ? "准备中" : cached ? "已就绪" : "下载并缓存"}
+          </button>
+          <button type="button" className="icon-button" aria-label={`清理${title}缓存`} onClick={onClear} disabled={!cached || preparing}>
+            <Trash2 size={15} />
+          </button>
+        </div>
+      </div>
+    </article>
+  );
+}
+
+export default function App() {
+  const [phase, setPhase] = useState<Phase>("empty");
+  const [file, setFile] = useState<File | null>(null);
+  const [analysis, setAnalysis] = useState<PdfAnalysis | null>(null);
+  const [settings, setSettings] = useState<ConversionSettings>(DEFAULT_SETTINGS);
+  const [progress, setProgress] = useState<ConversionProgress>(INITIAL_PROGRESS);
+  const [result, setResult] = useState<ConversionResult | null>(null);
+  const [coverUrl, setCoverUrl] = useState("");
+  const [downloadUrl, setDownloadUrl] = useState("");
+  const [analysisMessage, setAnalysisMessage] = useState("");
+  const [error, setError] = useState("");
+  const [dragActive, setDragActive] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [modelOpen, setModelOpen] = useState(false);
+  const [modelCacheLoading, setModelCacheLoading] = useState(false);
+  const [modelCacheError, setModelCacheError] = useState("");
+  const [ocrCache, setOcrCache] = useState<ModelCacheInfo | null>(null);
+  const [layoutCache, setLayoutCache] = useState<ModelCacheInfo | null>(null);
+  const [preparingModel, setPreparingModel] = useState<ModelKey | null>(null);
+  const [modelProgress, setModelProgress] = useState<{ message: string; percent: number | null } | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const modelAbortRef = useRef<AbortController | null>(null);
+  const analysisRequestRef = useRef(0);
+
+  const busy = phase === "analyzing" || phase === "converting";
+  const effectiveMode = settings.mode === "auto" ? (analysis?.kind === "text" ? "reflow" : "image") : settings.mode;
+
+  useEffect(() => () => {
+    if (coverUrl) URL.revokeObjectURL(coverUrl);
+  }, [coverUrl]);
+
+  useEffect(() => () => {
+    if (downloadUrl) URL.revokeObjectURL(downloadUrl);
+  }, [downloadUrl]);
+
+  useEffect(() => () => {
+    abortRef.current?.abort();
+    modelAbortRef.current?.abort();
+  }, []);
+
+  useEffect(() => {
+    if (!helpOpen && !modelOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      setHelpOpen(false);
+      if (modelOpen) {
+        modelAbortRef.current?.abort();
+        setModelOpen(false);
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [helpOpen, modelOpen]);
+
+  const refreshModelCache = useCallback(async () => {
+    setModelCacheLoading(true);
+    setModelCacheError("");
+    const [ocrResult, layoutResult] = await Promise.allSettled([getPaddleModelCacheInfo(), getLayoutModelCacheInfo()]);
+    if (ocrResult.status === "fulfilled") setOcrCache(ocrResult.value);
+    if (layoutResult.status === "fulfilled") setLayoutCache(layoutResult.value);
+    const failures = [ocrResult, layoutResult].filter((item) => item.status === "rejected");
+    if (failures.length) setModelCacheError("部分模型缓存状态读取失败，仍可继续下载。");
+    setModelCacheLoading(false);
+  }, []);
+
+  useEffect(() => {
+    if (modelOpen) void refreshModelCache();
+  }, [modelOpen, refreshModelCache]);
+
+  const updateSetting = <K extends keyof ConversionSettings>(key: K, value: ConversionSettings[K]) => {
+    if (phase === "result") setPhase("ready");
+    setSettings((current) => ({ ...current, [key]: value }));
+  };
+
+  const loadFile = async (nextFile: File) => {
+    if (busy) return;
+    setError("");
+    setResult(null);
+    setDownloadUrl("");
+    setAnalysis(null);
+    setCoverUrl("");
+    setProgress(INITIAL_PROGRESS);
+
+    if (!nextFile.name.toLowerCase().endsWith(".pdf") && nextFile.type !== "application/pdf") {
+      setError("请选择 PDF 文件。");
+      return;
+    }
+    if (nextFile.size === 0) {
+      setError("这个文件是空的，请选择有效的 PDF。");
+      return;
+    }
+
+    const requestId = ++analysisRequestRef.current;
+    setPhase("analyzing");
+    setAnalysisMessage("正在读取 PDF 结构");
+    try {
+      const header = await nextFile.slice(0, 5).text();
+      if (header !== "%PDF-") throw new Error("文件头不是有效的 PDF 格式。");
+      const nextAnalysis = await analyzePdf(nextFile, setAnalysisMessage);
+      if (requestId !== analysisRequestRef.current) return;
+      setFile(nextFile);
+      setAnalysis(nextAnalysis);
+      setCoverUrl(nextAnalysis.coverBlob ? URL.createObjectURL(nextAnalysis.coverBlob) : "");
+      setSettings({
+        ...DEFAULT_SETTINGS,
+        title: nextAnalysis.title,
+        author: nextAnalysis.author,
+        language: nextAnalysis.detectedLanguage ?? "zh-CN",
+        ocr: nextAnalysis.kind !== "text",
+        layoutAnalysis: nextAnalysis.kind !== "text",
+        ocrLanguage: nextAnalysis.detectedLanguage?.startsWith("en")
+          ? "en"
+          : nextAnalysis.detectedLanguage?.startsWith("ja")
+            ? "japan"
+            : "ch",
+        ocrModel: nextAnalysis.detectedLanguage?.startsWith("ja") ? "mobile" : "tiny",
+      });
+      setPhase("ready");
+    } catch (loadError) {
+      if (requestId !== analysisRequestRef.current) return;
+      setError(friendlyError(loadError));
+      setPhase("empty");
+    }
+  };
+
+  const onFileChange = (event: ChangeEvent<HTMLInputElement>) => {
+    const nextFile = event.target.files?.[0];
+    event.target.value = "";
+    if (nextFile) void loadFile(nextFile);
+  };
+
+  const onDrop = (event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    setDragActive(false);
+    const nextFile = event.dataTransfer.files?.[0];
+    if (nextFile) void loadFile(nextFile);
+  };
+
+  const reset = () => {
+    abortRef.current?.abort();
+    modelAbortRef.current?.abort();
+    analysisRequestRef.current += 1;
+    setPhase("empty");
+    setFile(null);
+    setAnalysis(null);
+    setResult(null);
+    setCoverUrl("");
+    setDownloadUrl("");
+    setError("");
+    setSettings(DEFAULT_SETTINGS);
+    setProgress(INITIAL_PROGRESS);
+    setModelOpen(false);
+    setPreparingModel(null);
+    setModelProgress(null);
+  };
+
+  const startConversion = async () => {
+    if (!file || !analysis || busy) return;
+    if (!settings.title.trim()) {
+      setError("请填写书籍标题。");
+      return;
+    }
+    setError("");
+    setResult(null);
+    setDownloadUrl("");
+    setPhase("converting");
+    const controller = new AbortController();
+    abortRef.current = controller;
+    try {
+      const nextResult = await convertPdfToEpub(
+        file,
+        { ...settings, title: settings.title.trim(), author: settings.author.trim() },
+        analysis,
+        setProgress,
+        controller.signal,
+      );
+      setResult(nextResult);
+      setDownloadUrl(URL.createObjectURL(nextResult.blob));
+      setPhase("result");
+    } catch (conversionError) {
+      if (conversionError instanceof DOMException && conversionError.name === "AbortError") {
+        setProgress({ ...INITIAL_PROGRESS, message: "已取消转换" });
+        setPhase("ready");
+      } else {
+        setError(friendlyError(conversionError));
+        setPhase("ready");
+      }
+    } finally {
+      abortRef.current = null;
+    }
+  };
+
+  const prepareModel = async (kind: ModelKey): Promise<boolean> => {
+    if (preparingModel) return false;
+    const controller = new AbortController();
+    modelAbortRef.current = controller;
+    setPreparingModel(kind);
+    setModelCacheError("");
+    setModelProgress({ message: kind === "ocr" ? "正在准备飞桨 OCR 模型" : "正在检查版面分析能力", percent: null });
+    try {
+      if (kind === "ocr") {
+        const { createPaddleOcrEngine, disposeOcrEngine } = await import("./lib/ocr");
+        const engine = await createPaddleOcrEngine(settings, (modelProgress) => {
+          if (controller.signal.aborted) return;
+          setModelProgress({
+            message: modelProgress.cached ? "飞桨 OCR 模型已命中缓存" : "正在下载飞桨 OCR 模型",
+            percent: modelProgress.totalBytes ? Math.min(100, (modelProgress.loadedBytes / modelProgress.totalBytes) * 100) : null,
+          });
+        }, controller.signal);
+        await disposeOcrEngine(engine);
+      } else {
+        const { createLayoutDetector, disposeLayoutDetector } = await import("./lib/layout");
+        const detector = await createLayoutDetector((layoutProgress) => {
+          if (controller.signal.aborted) return;
+          const match = layoutProgress.message.match(/(\d+)%/);
+          setModelProgress({ message: layoutProgress.message, percent: match ? Number(match[1]) : null });
+        }, analysis?.pageCount ?? 0, controller.signal);
+        await disposeLayoutDetector(detector);
+      }
+      if (!controller.signal.aborted) {
+        setModelProgress({ message: "模型已准备好，转换时可直接使用", percent: 100 });
+        await refreshModelCache();
+      }
+      return true;
+    } catch (modelError) {
+      if (controller.signal.aborted || (modelError instanceof DOMException && modelError.name === "AbortError")) {
+        setModelProgress({ message: "已取消模型准备", percent: null });
+      } else {
+        setModelCacheError(friendlyError(modelError));
+      }
+      return false;
+    } finally {
+      if (modelAbortRef.current === controller) {
+        modelAbortRef.current = null;
+        setPreparingModel(null);
+      }
+    }
+  };
+
+  const prepareRequiredModels = async () => {
+    const required: ModelKey[] = [];
+    if (settings.ocr) required.push("ocr");
+    if (settings.layoutAnalysis && settings.mode !== "image") required.push("layout");
+    if (!required.length) {
+      setModelCacheError("当前转换设置无需下载模型。");
+      return;
+    }
+    for (const kind of required) {
+      if (!await prepareModel(kind)) break;
+    }
+  };
+
+  const clearModelCache = async (kind: ModelKey) => {
+    if (preparingModel) return;
+    setModelCacheError("");
+    try {
+      if (kind === "ocr") await clearPaddleModelCache();
+      else await clearLayoutModelCache();
+      setModelProgress({ message: "缓存已清理，下次使用会重新下载", percent: null });
+      await refreshModelCache();
+    } catch (cacheError) {
+      setModelCacheError(friendlyError(cacheError));
+    }
+  };
+
+  const closeModelManager = () => {
+    modelAbortRef.current?.abort();
+    setModelOpen(false);
+  };
+
+  const kindLabel = analysis?.kind === "text" ? "文字版" : analysis?.kind === "mixed" ? "混合版" : "扫描版";
+  const smartMixed = settings.mode === "auto" && analysis?.kind !== "text";
+  const showImageOptions = effectiveMode === "image" || smartMixed || (analysis?.kind !== "text" && settings.mode === "reflow");
+  const modeLabel = smartMixed ? "智能混合" : effectiveMode === "reflow" ? "流式重排" : "固定版面";
+  const resultModeLabel = result?.mode === "mixed" ? "智能混合" : result?.mode === "image" ? "固定版面" : "流式重排";
+  const needsOcr = settings.ocr && showImageOptions;
+  const needsLayout = settings.layoutAnalysis && settings.mode !== "image";
+  const requiredModelCount = Number(needsOcr) + Number(needsLayout);
+  const estimatedDownloadMb = (needsOcr ? (settings.ocrModel === "tiny" ? 6.3 : 21.5) : 0) + (needsLayout ? 74 : 0);
+
+  return (
+    <div className="app-shell">
+      <header className="site-header">
+        <a className="brand" href="#" aria-label="页舟首页" onClick={(event) => { event.preventDefault(); if (!busy) reset(); }}>
+          <span className="brand-mark"><Sailboat size={22} strokeWidth={1.8} /></span>
+          <span className="brand-name">页舟<span className="brand-dot">.</span></span>
+          <span className="brand-divider" />
+          <span className="brand-subtitle">PDF → EPUB 工作台</span>
+        </a>
+        <div className="header-actions">
+          <span className="local-badge"><ShieldCheck size={15} /> 100% 本地处理</span>
+          <button type="button" className="header-button" onClick={() => setModelOpen(true)} disabled={busy}><Database size={16} /> 模型与缓存</button>
+          <button type="button" className="help-button" onClick={() => setHelpOpen(true)}><CircleHelp size={17} /> 使用指南</button>
+        </div>
+      </header>
+
+      <main className="main-content">
+        <section className="workbench-hero">
+          <div className="hero-copy">
+            <div className="eyebrow"><span /> LOCAL EPUB WORKBENCH</div>
+            <h1>让 PDF 到 EPUB，<br /><em>只差一次整理。</em></h1>
+            <p>识别文字、保留插图、理顺阅读顺序。所有处理都在你的浏览器中完成。</p>
+          </div>
+          <div className="hero-flow" aria-label="转换流程">
+            <div className="flow-step is-current"><span>01</span><FileUp size={18} /><strong>上传 PDF</strong></div>
+            <ArrowRight size={16} className="flow-arrow" />
+            <div className="flow-step"><span>02</span><Settings2 size={18} /><strong>确认设置</strong></div>
+            <ArrowRight size={16} className="flow-arrow" />
+            <div className="flow-step"><span>03</span><FolderDown size={18} /><strong>下载 EPUB</strong></div>
+          </div>
+        </section>
+
+        {error && (
+          <div className="error-banner" role="alert">
+            <AlertTriangle size={18} />
+            <span>{error}</span>
+            <button type="button" aria-label="关闭错误提示" onClick={() => setError("")}><X size={16} /></button>
+          </div>
+        )}
+
+        {phase === "empty" || phase === "analyzing" ? (
+          <section className="upload-workbench">
+            <div className="upload-panel">
+              <div className="workspace-topline">
+                <div className="step-label"><span className="step-number">01</span> 选择你的书籍</div>
+                <span className="workspace-hint">支持标准 PDF · 建议 500 MB 以内</span>
+              </div>
+              <div
+                className={`dropzone ${dragActive ? "is-dragging" : ""} ${phase === "analyzing" ? "is-loading" : ""}`}
+                data-testid="dropzone"
+                onDragEnter={(event) => { event.preventDefault(); if (!busy) setDragActive(true); }}
+                onDragOver={(event) => event.preventDefault()}
+                onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node)) setDragActive(false); }}
+                onDrop={onDrop}
+              >
+                <input ref={fileInputRef} className="visually-hidden" type="file" accept=".pdf,application/pdf" onChange={onFileChange} disabled={busy} data-testid="file-input" />
+                {phase === "analyzing" ? (
+                  <>
+                    <div className="upload-icon loading-icon"><LoaderCircle size={32} className="spin" /></div>
+                    <h2>正在了解这本书…</h2>
+                    <p>{analysisMessage}</p>
+                    <div className="indeterminate-bar"><span /></div>
+                  </>
+                ) : (
+                  <>
+                    <div className="upload-icon"><UploadCloud size={32} strokeWidth={1.5} /></div>
+                    <span className="upload-overline">DROP YOUR PDF HERE</span>
+                    <h2>把 PDF 拖到这里</h2>
+                    <p>或从设备中选择一本书，页舟会完成剩下的工作。</p>
+                    <button type="button" className="primary-button upload-button" onClick={() => fileInputRef.current?.click()}>
+                      <FileUp size={17} /> 选择 PDF 文件 <ArrowRight size={16} />
+                    </button>
+                    <span className="dropzone-note"><LockKeyhole size={13} /> 无需注册 · 不会上传 · 完全免费</span>
+                  </>
+                )}
+              </div>
+              <div className="upload-bottom">
+                <div><FileText size={18} /><span><strong>文字版 PDF</strong><small>提取段落，生成可自适应屏幕的 EPUB</small></span></div>
+                <div><Image size={18} /><span><strong>扫描与混合版 PDF</strong><small>飞桨 OCR 添加可搜索文字，保留插图与复杂页面</small></span></div>
+                <div><Languages size={18} /><span><strong>中英日识别</strong><small>自动选择轻量或标准模型，本地缓存后续复用</small></span></div>
+              </div>
+            </div>
+
+            <aside className="intake-panel">
+              <div className="intake-heading"><span><Sparkles size={18} /></span><div><small>SMART INTAKE</small><h2>一本书，三种整理方式</h2></div></div>
+              <div className="capability-list">
+                <div><span><BookOpenText size={18} /></span><div><strong>纯文字智能重排</strong><p>自动分章、目录与书籍元数据。</p></div></div>
+                <div><span><ScanText size={18} /></span><div><strong>扫描页飞桨 OCR</strong><p>生成隐藏但可搜索的文字层。</p></div></div>
+                <div><span><Image size={18} /></span><div><strong>插图与复杂版面保留</strong><p>安全页裁图重排，复杂页保留原版。</p></div></div>
+              </div>
+              <button type="button" className="model-manager-entry" onClick={() => setModelOpen(true)} disabled={busy}>
+                <span className="model-entry-icon"><Database size={19} /></span>
+                <span><strong>模型下载与缓存</strong><small>提前准备，转换时无需等待</small></span>
+                <ArrowUpRight size={17} />
+              </button>
+              <div className="privacy-note"><ShieldCheck size={16} /><span>PDF 不会上传。只有 OCR 与版面模型需要从网络下载。</span></div>
+            </aside>
+          </section>
+        ) : (
+          <section className="workspace editor-workspace">
+            <div className="workspace-topline">
+              <div className="step-label"><span className="step-number">{phase === "result" ? "03" : "02"}</span>{phase === "result" ? "你的电子书已就绪" : "设置转换选项"}</div>
+              <button type="button" className="text-button" onClick={reset} disabled={phase === "converting"}><RotateCcw size={14} /> 换一本书</button>
+            </div>
+
+            <div className="source-strip">
+              <span className="source-icon"><FileText size={19} /></span>
+              <div className="source-name"><strong>{file?.name}</strong><span>{formatBytes(file?.size ?? 0)} · {analysis?.pageCount} 页</span></div>
+              <span className={`kind-badge kind-${analysis?.kind}`}><span />{kindLabel}</span>
+              {analysis?.hasTrailingInfoPage && <span className="detected-note"><CheckCircle2 size={14} /> 已识别末尾来源说明页</span>}
+            </div>
+
+            <div className="workbench-grid">
+              <div className="settings-column">
+                <section className="panel book-details-panel">
+                  <div className="panel-heading"><BookMarked size={18} /><h2>书籍信息</h2><span>自动读取，可修改</span></div>
+                  <div className="book-identity">
+                    <div className="cover-preview">
+                      {coverUrl ? <img src={coverUrl} alt="PDF 首页预览" /> : <BookOpen size={34} />}
+                      <span>PDF 首页</span>
+                    </div>
+                    <div className="book-meta">
+                      <span className="meta-overline">BOOK METADATA</span>
+                      <h3>{settings.title || "未命名书籍"}</h3>
+                      <p>{settings.author || "作者信息将在 EPUB 中显示为“未知作者”"}</p>
+                      <div className="meta-tags"><span>EPUB 3</span><span>{analysis?.pageCount} 页</span><span>{modeLabel}</span></div>
+                    </div>
+                  </div>
+                  <div className="form-grid">
+                    <label className="field"><span>书籍标题</span><input value={settings.title} onChange={(event) => updateSetting("title", event.target.value)} disabled={busy} placeholder="输入书籍标题" /></label>
+                    <label className="field"><span>作者</span><input value={settings.author} onChange={(event) => updateSetting("author", event.target.value)} disabled={busy} placeholder="未知作者" /></label>
+                    <label className="field"><span>正文语言</span><div className="select-wrap"><select value={settings.language} onChange={(event) => updateSetting("language", event.target.value)} disabled={busy}><option value="zh-CN">简体中文</option><option value="zh-TW">繁体中文</option><option value="en">English</option><option value="ja">日本語</option><option value="ko">한국어</option><option value="fr">Français</option><option value="de">Deutsch</option><option value="es">Español</option></select><ChevronDown size={15} /></div></label>
+                  </div>
+                </section>
+
+                <section className="panel conversion-panel">
+                  <div className="panel-heading"><Settings2 size={18} /><h2>转换偏好</h2><span>{smartMixed ? "逐页智能判断" : effectiveMode === "reflow" ? "文字优先" : "版式优先"}</span></div>
+                  <div className="mode-section">
+                    <div className="field-label">排版方式</div>
+                    <ModeSelector value={settings.mode} onChange={(value) => updateSetting("mode", value)} disabled={busy} />
+                    <p className="mode-explanation">
+                      {settings.mode === "auto"
+                        ? analysis?.kind === "text"
+                          ? "检测到文字层，将提取段落并智能重排。"
+                          : settings.layoutAnalysis
+                            ? "飞桨 OCR 识别文字，版面模型逐页判断：安全页面重排，插图、表格或复杂页面保留原版。"
+                            : "将保留原版并 OCR；开启智能版面分析后，可逐页重排安全页面。"
+                        : effectiveMode === "reflow"
+                          ? settings.layoutAnalysis
+                            ? "重排文字并保留可安全裁剪的插图；表格、公式或复杂页面保留原版。"
+                            : "提取 PDF 中的文字，生成可调整字号与字体大小的 EPUB。"
+                          : "每页保留高清原图，OCR 文字作为隐藏的可搜索层。"}
+                    </p>
+                  </div>
+
+                  {settings.mode !== "image" && (
+                    <div className="settings-group">
+                      <SettingRow icon={<ScanText size={17} />} title="智能版面分析" description="逐页识别文字、插图、表格与阅读顺序">
+                        <Toggle checked={settings.layoutAnalysis} onChange={(value) => updateSetting("layoutAnalysis", value)} disabled={busy} label="启用智能版面分析" />
+                      </SettingRow>
+                      {settings.layoutAnalysis && (
+                        <button type="button" className="download-notice" onClick={() => setModelOpen(true)} disabled={busy}>
+                          <CloudDownload size={15} />
+                          <span>首次使用需下载约 74 MB 版面模型，可提前准备并缓存。</span>
+                          <ArrowUpRight size={14} />
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {showImageOptions && (
+                    <div className="settings-group">
+                      <SettingRow icon={<ScanText size={17} />} title="飞桨 OCR 文字识别" description={settings.ocr ? settings.ocrModel === "tiny" ? "本地运行 · 轻量模型约 6.3 MB" : "本地运行 · 标准模型约 21.5 MB" : "为扫描页和图中文字添加可搜索内容"}>
+                        <Toggle checked={settings.ocr} onChange={(value) => updateSetting("ocr", value)} disabled={busy} label="启用飞桨 OCR 文字识别" />
+                      </SettingRow>
+                      {settings.ocr && (
+                        <>
+                          <label className="inline-select"><span>OCR 模型</span><div className="select-wrap"><select value={settings.ocrModel} onChange={(event) => updateSetting("ocrModel", event.target.value as ConversionSettings["ocrModel"])} disabled={busy}><option value="tiny">轻量 · 约 6.3 MB</option><option value="mobile">标准 · 约 21.5 MB</option></select><ChevronDown size={14} /></div></label>
+                          <label className="inline-select"><span>识别语言</span><div className="select-wrap"><select value={settings.ocrLanguage} onChange={(event) => updateSetting("ocrLanguage", event.target.value as ConversionSettings["ocrLanguage"])} disabled={busy}><option value="ch">简体中文 + English</option><option value="en">English</option><option value="japan">日本語</option></select><ChevronDown size={14} /></div></label>
+                        </>
+                      )}
+                      <SettingRow icon={<Image size={17} />} title="页面清晰度" description="更高 DPI 会增加文件体积和耗时">
+                        <div className="select-wrap compact"><select value={settings.dpi} onChange={(event) => updateSetting("dpi", Number(event.target.value))} disabled={busy}><option value={96}>轻量 · 96 DPI</option><option value={120}>标准 · 120 DPI</option><option value={150}>清晰 · 150 DPI</option><option value={180}>高清 · 180 DPI</option></select><ChevronDown size={14} /></div>
+                      </SettingRow>
+                      <SettingRow icon={<Sparkles size={17} />} title="JPEG 质量" description={`${Math.round(settings.quality * 100)}% · 推荐 80–90%`}>
+                        <input className="quality-range" type="range" min="0.7" max="0.95" step="0.01" value={settings.quality} onChange={(event) => updateSetting("quality", Number(event.target.value))} disabled={busy} aria-label="JPEG 质量" />
+                      </SettingRow>
+                      <SettingRow icon={<BookOpen size={17} />} title="目录分组" description="每组页面在阅读器目录中显示一项">
+                        <div className="select-wrap compact"><select value={settings.pagesPerSection} onChange={(event) => updateSetting("pagesPerSection", Number(event.target.value))} disabled={busy}><option value={10}>10 页 / 组</option><option value={20}>20 页 / 组</option><option value={30}>30 页 / 组</option><option value={50}>50 页 / 组</option></select><ChevronDown size={14} /></div>
+                      </SettingRow>
+                    </div>
+                  )}
+
+                  <div className="settings-group">
+                    <SettingRow icon={<BookMarked size={17} />} title="包含封面" description={analysis?.coverBlob ? "使用 PDF 首页作为 EPUB 封面" : "PDF 首页不可用，将生成文字封面"}>
+                      <Toggle checked={settings.includeCover} onChange={(value) => updateSetting("includeCover", value)} disabled={busy} label="包含封面" />
+                    </SettingRow>
+                    {analysis?.hasTrailingInfoPage && (
+                      <SettingRow icon={<FileCheck2 size={17} />} title="移除来源说明页" description="自动排除 PDF 末尾的扫描来源信息页">
+                        <Toggle checked={settings.removeTrailingInfo} onChange={(value) => updateSetting("removeTrailingInfo", value)} disabled={busy} label="移除来源说明页" />
+                      </SettingRow>
+                    )}
+                  </div>
+                </section>
+              </div>
+
+              <aside className="summary-column">
+                {phase === "result" && result ? (
+                  <div className="download-card">
+                    <div className="success-mark"><CheckCircle2 size={30} /></div>
+                    <span className="card-overline">EPUB READY</span>
+                    <h2>电子书已准备好</h2>
+                    <p className="download-filename">{result.filename}</p>
+                    <div className="download-stats">
+                      <span><strong>{formatBytes(result.size)}</strong>文件大小</span>
+                      <span><strong>{result.pageCount}</strong>页数</span>
+                      <span><strong>{resultModeLabel}</strong>排版</span>
+                    </div>
+                    <a className="primary-button download-button" href={downloadUrl} download={result.filename}><Download size={19} /> 下载 EPUB</a>
+                    <button type="button" className="secondary-button adjust-button" onClick={() => setPhase("ready")}><RotateCcw size={15} /> 调整设置</button>
+                    <span className="download-hint"><FolderDown size={14} /> 文件已在本地生成，点击后由浏览器保存</span>
+                  </div>
+                ) : phase === "converting" ? (
+                  <div className="conversion-card" aria-live="polite">
+                    <div className="conversion-card-head"><span className="conversion-icon"><LoaderCircle size={22} className="spin" /></span><div><small>CONVERTING</small><h2>正在整理你的书籍</h2></div><strong>{Math.round(progress.percent)}%</strong></div>
+                    <p className="conversion-message">{progress.message}</p>
+                    <div className="progress-track"><span style={{ width: `${Math.min(100, progress.percent)}%` }} /></div>
+                    <div className="progress-foot"><span>{progress.currentPage > 0 ? `进度 ${progress.currentPage} / ${progress.totalPages}` : "正在准备转换环境"}</span><button type="button" onClick={() => abortRef.current?.abort()}>取消转换</button></div>
+                    <div className="conversion-privacy"><ShieldCheck size={14} /> 模型推理与 EPUB 打包均在本地完成</div>
+                  </div>
+                ) : (
+                  <div className="conversion-card">
+                    <div className="summary-cover">{coverUrl ? <img src={coverUrl} alt="" /> : <BookOpen size={30} />}</div>
+                    <span className="card-overline">CONVERSION SUMMARY</span>
+                    <h2>{modeLabel} EPUB</h2>
+                    <p>{smartMixed ? "逐页选择最合适的排版方式" : effectiveMode === "reflow" ? "文字优先，适合自适应阅读" : "保留高清原版页面"}</p>
+                    <div className="summary-list">
+                      <div><span><FileText size={15} /> 源文件</span><strong>{analysis?.pageCount} 页 · {kindLabel}</strong></div>
+                      <div><span><PackageCheck size={15} /> 输出</span><strong>EPUB 3 · {settings.pagesPerSection} 页/目录组</strong></div>
+                      <div><span><Database size={15} /> 模型</span><strong>{requiredModelCount ? `${requiredModelCount} 项 · 约 ${estimatedDownloadMb.toFixed(1)} MB` : "无需下载"}</strong></div>
+                    </div>
+                    <button type="button" className="model-summary-button" onClick={() => setModelOpen(true)}><CloudDownload size={15} /> 管理模型下载与缓存 <ArrowUpRight size={14} /></button>
+                    <button type="button" className="primary-button convert-button" onClick={() => void startConversion()} data-testid="convert-button"><Sparkles size={17} /> 开始转换 <ArrowRight size={17} /></button>
+                    <span className="action-footnote"><LockKeyhole size={13} /> PDF 不会离开当前设备</span>
+                  </div>
+                )}
+                <div className="privacy-note"><ShieldCheck size={16} /><span>PDF 只在当前浏览器标签页中读取，不会发送到任何服务器。</span></div>
+              </aside>
+            </div>
+
+            {phase === "result" && result && (
+              <div className="result-details">
+                {result.warnings.length > 0 && <div className="warning-note"><AlertTriangle size={15} />{result.warnings.join("；")}</div>}
+                <details className="toc-preview">
+                  <summary>预览目录 <span>{result.chapters.length} 个目录项</span><ChevronDown size={15} /></summary>
+                  <ol>{result.chapters.map((chapter, index) => <li key={`${chapter.file}-${index}`}><span>{String(index + 1).padStart(2, "0")}</span>{chapter.title}<small>源 PDF 第 {chapter.page} 页</small></li>)}</ol>
+                </details>
+              </div>
+            )}
+          </section>
+        )}
+
+        <section className="trust-strip">
+          <span><ShieldCheck size={16} /> 本地转换，不上传文件</span>
+          <span><Zap size={16} /> WebAssembly 驱动，无需安装</span>
+          <span><FileCheck2 size={16} /> 输出标准 EPUB 3 电子书</span>
+        </section>
+      </main>
+
+      <footer className="site-footer"><span>页舟 <span className="footer-dot">·</span> 给书籍一次新的开始</span><span>pdf.js <span>×</span> PP-DocLayoutV3 <span>×</span> PaddleOCR <span>×</span> JSZip</span></footer>
+
+      {modelOpen && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) closeModelManager(); }}>
+          <aside className="model-drawer" role="dialog" aria-modal="true" aria-labelledby="model-title">
+            <div className="drawer-head">
+              <div><span className="drawer-icon"><Database size={20} /></span><div><small>MODEL MANAGER</small><h2 id="model-title">模型下载与缓存</h2></div></div>
+              <button type="button" className="modal-close" aria-label="关闭模型管理" onClick={closeModelManager}><X size={19} /></button>
+            </div>
+            <p className="drawer-intro">提前下载模型，转换时即可直接使用。只下载模型文件，不会上传你的 PDF。</p>
+            {modelCacheLoading && <div className="cache-loading"><LoaderCircle size={15} className="spin" /> 正在检查本地缓存…</div>}
+            {modelCacheError && <div className="drawer-error" role="alert"><AlertTriangle size={15} />{modelCacheError}</div>}
+            <div className="model-list">
+              <ModelCard
+                icon={<ScanText size={20} />}
+                title="飞桨 OCR"
+                description={settings.ocrModel === "tiny" ? "PP-OCRv6 轻量检测 + 识别" : "PP-OCRv5 标准检测 + 识别"}
+                size={settings.ocrModel === "tiny" ? "约 6.3 MB" : "约 21.5 MB"}
+                cache={ocrCache}
+                required={needsOcr}
+                preparing={preparingModel === "ocr"}
+                onPrepare={() => void prepareModel("ocr")}
+                onClear={() => void clearModelCache("ocr")}
+              />
+              <ModelCard
+                icon={<BookOpenText size={20} />}
+                title="智能版面分析"
+                description="PP-DocLayoutV3 · WebGPU / WASM 自动回退"
+                size="约 74 MB"
+                cache={layoutCache}
+                required={needsLayout}
+                preparing={preparingModel === "layout"}
+                onPrepare={() => void prepareModel("layout")}
+                onClear={() => void clearModelCache("layout")}
+              />
+            </div>
+            {modelProgress && (
+              <div className="model-progress" aria-live="polite">
+                <div><span>{preparingModel ? <LoaderCircle size={15} className="spin" /> : <CheckCircle2 size={15} />}{modelProgress.message}</span>{modelProgress.percent !== null && <strong>{Math.round(modelProgress.percent)}%</strong>}</div>
+                <div className="progress-track">{modelProgress.percent !== null && <span style={{ width: `${Math.min(100, modelProgress.percent)}%` }} />}</div>
+              </div>
+            )}
+            <div className="drawer-actions">
+              <button type="button" className="primary-button" onClick={() => void prepareRequiredModels()} disabled={Boolean(preparingModel) || !requiredModelCount}><CloudDownload size={17} /> 一键准备当前所需模型</button>
+              {preparingModel && <button type="button" className="secondary-button" onClick={() => modelAbortRef.current?.abort()}>取消下载</button>}
+            </div>
+            <div className="drawer-note"><HardDrive size={15} /><span>缓存空间因浏览器而异；清理后不会影响已生成的 EPUB。</span></div>
+          </aside>
+        </div>
+      )}
+
+      {helpOpen && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setHelpOpen(false); }}>
+          <section className="help-modal" role="dialog" aria-modal="true" aria-labelledby="help-title">
+            <button type="button" className="modal-close" aria-label="关闭使用指南" onClick={() => setHelpOpen(false)}><X size={19} /></button>
+            <span className="modal-icon"><Sailboat size={26} /></span>
+            <span className="eyebrow">QUICK GUIDE</span>
+            <h2 id="help-title">三步，把 PDF 变成 EPUB</h2>
+            <div className="guide-step"><span>1</span><div><h3>选择一本书</h3><p>拖入 PDF 或点击选择。页舟会检查页数、文字层和封面，全程在本地完成。</p></div></div>
+            <div className="guide-step"><span>2</span><div><h3>确认智能转换设置</h3><p><strong>智能</strong>会结合文字层、飞桨 OCR 和 PP-DocLayoutV3：纯文字页重排，安全插图页保留裁剪插图，表格、公式或复杂页面保留原版。</p></div></div>
+            <div className="guide-step"><span>3</span><div><h3>准备模型，完成后下载</h3><p>在<strong>模型与缓存</strong>中可提前下载、查看状态或清理模型。转换完成后，点击结果区的大按钮即可保存 EPUB。</p></div></div>
+            <div className="guide-tip"><AlertTriangle size={17} /><p>大文件转换会占用较多内存，建议关闭其他标签页。扫描书建议从 120 DPI 开始，确认效果后再尝试更高清晰度。</p></div>
+            <button type="button" className="primary-button modal-done" onClick={() => setHelpOpen(false)}>知道了 <ArrowRight size={16} /></button>
+          </section>
+        </div>
+      )}
+    </div>
+  );
+}
