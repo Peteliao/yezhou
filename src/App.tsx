@@ -35,7 +35,8 @@ import {
   Zap,
 } from "lucide-react";
 import { abortable, analyzePdf } from "./lib/pdf";
-import { convertPdfToEpub } from "./lib/epub";
+import { convertPdfToEbook } from "./lib/epub";
+import { EBOOK_FORMATS } from "./lib/ebook-formats";
 import {
   clearLayoutModelCache,
   clearPaddleModelCache,
@@ -48,11 +49,13 @@ import type {
   ConversionProgress,
   ConversionResult,
   ConversionSettings,
+  EbookFormat,
   PdfAnalysis,
 } from "./types";
 
 type Phase = "empty" | "analyzing" | "ready" | "converting" | "result";
 type ModelKey = "ocr-tiny" | "ocr-mobile" | "layout";
+const OUTPUT_FORMATS: EbookFormat[] = ["epub", "fb2", "html", "txt"];
 
 const INITIAL_PROGRESS: ConversionProgress = {
   stage: "idle",
@@ -78,6 +81,7 @@ const DEFAULT_SETTINGS: ConversionSettings = {
   removeTrailingInfo: true,
   verticalMode: "ask",
   scriptMode: "keep",
+  outputFormat: "epub",
 };
 
 function requiredModelsFor(settings: ConversionSettings, analysis: PdfAnalysis | null): ModelKey[] {
@@ -422,7 +426,7 @@ export default function App() {
     const controller = new AbortController();
     abortRef.current = controller;
     try {
-      const nextResult = await abortable(convertPdfToEpub(
+      const nextResult = await abortable(convertPdfToEbook(
         file,
         { ...conversionSettings, title: conversionSettings.title.trim(), author: conversionSettings.author.trim() },
         analysis,
@@ -615,6 +619,15 @@ export default function App() {
   const showImageOptions = effectiveMode === "image" || smartMixed || (analysis?.kind !== "text" && settings.mode === "reflow");
   const modeLabel = smartMixed ? "智能混合" : effectiveMode === "reflow" ? "流式重排" : "固定版面";
   const resultModeLabel = result?.mode === "mixed" ? "智能混合" : result?.mode === "image" ? "固定版面" : "流式重排";
+  const outputFormatLabel = EBOOK_FORMATS[settings.outputFormat].label;
+  const resultFormatLabel = result ? EBOOK_FORMATS[result.format].label : outputFormatLabel;
+  const outputFormatDescription = settings.outputFormat === "txt"
+    ? "仅保留文字，不包含图片与版式"
+    : settings.outputFormat === "html"
+      ? "单文件网页，图片内嵌"
+      : settings.outputFormat === "fb2"
+        ? "适合 FictionBook 阅读器，固定页将重排"
+        : "兼容性最佳，支持重排与固定版面";
   const needsOcr = settings.ocr && showImageOptions;
   const needsLayout = settings.layoutAnalysis && settings.mode !== "image";
   const requiredModelCount = Number(needsOcr) + Number(needsLayout);
@@ -627,7 +640,7 @@ export default function App() {
           <span className="brand-mark"><Sailboat size={22} strokeWidth={1.8} /></span>
           <span className="brand-name">页舟<span className="brand-dot">.</span></span>
           <span className="brand-divider" />
-          <span className="brand-subtitle">PDF → EPUB 工作台</span>
+          <span className="brand-subtitle">PDF → 电子书工作台</span>
         </a>
         <div className="header-actions">
           <span className="local-badge"><ShieldCheck size={15} /> 100% 本地处理</span>
@@ -639,8 +652,8 @@ export default function App() {
       <main className="main-content">
         <section className="workbench-hero">
           <div className="hero-copy">
-            <div className="eyebrow"><span /> LOCAL EPUB WORKBENCH</div>
-            <h1>让 PDF 到 EPUB，<br /><em>只差一次整理。</em></h1>
+            <div className="eyebrow"><span /> LOCAL EBOOK WORKBENCH</div>
+            <h1>让 PDF 到电子书，<br /><em>只差一次整理。</em></h1>
             <p>识别文字、保留插图、理顺阅读顺序。所有处理都在你的浏览器中完成。</p>
           </div>
           <div className="hero-flow" aria-label="转换流程">
@@ -648,7 +661,7 @@ export default function App() {
             <ArrowRight size={16} className="flow-arrow" />
             <div className="flow-step"><span>02</span><Settings2 size={18} /><strong>确认设置</strong></div>
             <ArrowRight size={16} className="flow-arrow" />
-            <div className="flow-step"><span>03</span><FolderDown size={18} /><strong>下载 EPUB</strong></div>
+            <div className="flow-step"><span>03</span><FolderDown size={18} /><strong>下载电子书</strong></div>
           </div>
         </section>
 
@@ -697,7 +710,7 @@ export default function App() {
                 )}
               </div>
               <div className="upload-bottom">
-                <div><FileText size={18} /><span><strong>文字版 PDF</strong><small>提取段落，生成可自适应屏幕的 EPUB</small></span></div>
+                <div><FileText size={18} /><span><strong>文字版 PDF</strong><small>提取段落，生成可自适应屏幕的电子书</small></span></div>
                 <div><Image size={18} /><span><strong>扫描与混合版 PDF</strong><small>飞桨 OCR 添加可搜索文字，保留插图与复杂页面</small></span></div>
                 <div><Languages size={18} /><span><strong>中英日识别</strong><small>轻量与标准模型可分别下载、独立缓存</small></span></div>
               </div>
@@ -745,8 +758,8 @@ export default function App() {
                     <div className="book-meta">
                       <span className="meta-overline">BOOK METADATA</span>
                       <h3>{settings.title || "未命名书籍"}</h3>
-                      <p>{settings.author || "作者信息将在 EPUB 中显示为“未知作者”"}</p>
-                      <div className="meta-tags"><span>EPUB 3</span><span>{analysis?.pageCount} 页</span><span>{modeLabel}</span></div>
+                      <p>{settings.author || "作者信息将在电子书中显示为“未知作者”"}</p>
+                      <div className="meta-tags"><span>{outputFormatLabel}</span><span>{analysis?.pageCount} 页</span><span>{modeLabel}</span></div>
                     </div>
                   </div>
                   <div className="form-grid">
@@ -758,6 +771,11 @@ export default function App() {
 
                 <section className="panel conversion-panel">
                   <div className="panel-heading"><Settings2 size={18} /><h2>转换偏好</h2><span>{smartMixed ? "逐页智能判断" : effectiveMode === "reflow" ? "文字优先" : "版式优先"}</span></div>
+                  <div className="settings-group">
+                    <SettingRow icon={<PackageCheck size={17} />} title="输出格式" description={outputFormatDescription}>
+                      <div className="select-wrap compact"><select value={settings.outputFormat} onChange={(event) => updateSetting("outputFormat", event.target.value as EbookFormat)} disabled={busy} aria-label="电子书输出格式">{OUTPUT_FORMATS.map((format) => <option key={format} value={format}>{EBOOK_FORMATS[format].label}</option>)}</select><ChevronDown size={14} /></div>
+                    </SettingRow>
+                  </div>
                   <div className="mode-section">
                     <div className="field-label">排版方式</div>
                     <ModeSelector value={settings.mode} onChange={(value) => updateSetting("mode", value)} disabled={busy} />
@@ -771,7 +789,7 @@ export default function App() {
                         : effectiveMode === "reflow"
                           ? settings.layoutAnalysis
                             ? "重排文字并保留可安全裁剪的插图；表格、公式或复杂页面保留原版。"
-                            : "提取 PDF 中的文字，生成可调整字号与字体大小的 EPUB。"
+                            : "提取 PDF 中的文字，生成可调整字号与字体大小的电子书。"
                           : "每页保留高清原图，OCR 文字作为隐藏的可搜索层。"}
                     </p>
                   </div>
@@ -824,7 +842,7 @@ export default function App() {
                   )}
 
                   <div className="settings-group">
-                    <SettingRow icon={<BookMarked size={17} />} title="包含封面" description={analysis?.coverBlob ? "使用 PDF 首页作为 EPUB 封面" : "PDF 首页不可用，将生成文字封面"}>
+                    <SettingRow icon={<BookMarked size={17} />} title="包含封面" description={analysis?.coverBlob ? "使用 PDF 首页作为电子书封面" : "PDF 首页不可用，将生成文字封面"}>
                       <Toggle checked={settings.includeCover} onChange={(value) => updateSetting("includeCover", value)} disabled={busy} label="包含封面" />
                     </SettingRow>
                     {analysis?.hasTrailingInfoPage && (
@@ -840,7 +858,7 @@ export default function App() {
                 {phase === "result" && result ? (
                   <div className="download-card">
                     <div className="success-mark"><CheckCircle2 size={30} /></div>
-                    <span className="card-overline">EPUB READY</span>
+                    <span className="card-overline">{resultFormatLabel} READY</span>
                     <h2>电子书已准备好</h2>
                     <p className="download-filename">{result.filename}</p>
                     <div className="download-stats">
@@ -848,7 +866,7 @@ export default function App() {
                       <span><strong>{result.pageCount}</strong>页数</span>
                       <span><strong>{resultModeLabel}</strong>排版</span>
                     </div>
-                    <a className="primary-button download-button" href={downloadUrl} download={result.filename}><Download size={19} /> 下载 EPUB</a>
+                    <a className="primary-button download-button" href={downloadUrl} download={result.filename}><Download size={19} /> 下载 {resultFormatLabel}</a>
                     <button type="button" className="secondary-button adjust-button" onClick={() => setPhase("ready")}><RotateCcw size={15} /> 调整设置</button>
                     <span className="download-hint"><FolderDown size={14} /> 文件已在本地生成，点击后由浏览器保存</span>
                   </div>
@@ -858,17 +876,17 @@ export default function App() {
                     <p className="conversion-message">{progress.message}</p>
                     <div className="progress-track"><span style={{ width: `${Math.min(100, progress.percent)}%` }} /></div>
                     <div className="progress-foot"><span>{progress.currentPage > 0 ? `进度 ${progress.currentPage} / ${progress.totalPages}` : "正在准备转换环境"}</span><button type="button" onClick={() => abortRef.current?.abort()}>取消转换</button></div>
-                    <div className="conversion-privacy"><ShieldCheck size={14} /> 模型推理与 EPUB 打包均在本地完成</div>
+                    <div className="conversion-privacy"><ShieldCheck size={14} /> 模型推理与电子书打包均在本地完成</div>
                   </div>
                 ) : (
                   <div className="conversion-card">
                     <div className="summary-cover">{coverUrl ? <img src={coverUrl} alt="" /> : <BookOpen size={30} />}</div>
                     <span className="card-overline">CONVERSION SUMMARY</span>
-                    <h2>{modeLabel} EPUB</h2>
+                    <h2>{modeLabel} {outputFormatLabel}</h2>
                     <p>{smartMixed ? "逐页选择最合适的排版方式" : effectiveMode === "reflow" ? "文字优先，适合自适应阅读" : "保留高清原版页面"}</p>
                     <div className="summary-list">
                       <div><span><FileText size={15} /> 源文件</span><strong>{analysis?.pageCount} 页 · {kindLabel}</strong></div>
-                      <div><span><PackageCheck size={15} /> 输出</span><strong>EPUB 3 · {settings.pagesPerSection} 页/目录组</strong></div>
+                      <div><span><PackageCheck size={15} /> 输出</span><strong>{outputFormatLabel} · {settings.pagesPerSection} 页/目录组</strong></div>
                       <div><span><Database size={15} /> 模型</span><strong>{requiredModelCount ? `${requiredModelCount} 项 · 约 ${estimatedDownloadMb.toFixed(1)} MB` : "无需下载"}</strong></div>
                     </div>
                     <button type="button" className="model-summary-button" onClick={() => setModelOpen(true)}><CloudDownload size={15} /> 管理模型下载与缓存 <ArrowUpRight size={14} /></button>
@@ -895,7 +913,7 @@ export default function App() {
         <section className="trust-strip">
           <span><ShieldCheck size={16} /> 本地转换，不上传文件</span>
           <span><Zap size={16} /> WebAssembly 驱动，无需安装</span>
-          <span><FileCheck2 size={16} /> 输出标准 EPUB 3 电子书</span>
+          <span><FileCheck2 size={16} /> 输出 EPUB、FB2、HTML 与 TXT</span>
         </section>
       </main>
 
@@ -960,7 +978,7 @@ export default function App() {
               <button type="button" className="primary-button" onClick={() => void prepareRequiredModels()} disabled={Boolean(preparingModel) || autoPreparingModels || !requiredModelCount}><CloudDownload size={17} /> 一键准备当前所需模型</button>
               {preparingModel && <button type="button" className="secondary-button" onClick={() => modelAbortRef.current?.abort()}>取消下载</button>}
             </div>
-            <div className="drawer-note"><HardDrive size={15} /><span>缓存空间因浏览器而异；清理后不会影响已生成的 EPUB。</span></div>
+            <div className="drawer-note"><HardDrive size={15} /><span>缓存空间因浏览器而异；清理后不会影响已生成的电子书。</span></div>
           </aside>
         </div>
       )}
@@ -971,7 +989,7 @@ export default function App() {
             <span className="modal-icon"><BookOpenText size={26} /></span>
             <span className="eyebrow">VERTICAL LAYOUT</span>
             <h2 id="vertical-title">{verticalPrompt.source === "analysis" ? "检测到竖版书籍" : `第 ${verticalPrompt.page} 页检测到竖版文字`}</h2>
-            <p>这本书使用从右至左的竖排阅读顺序。请选择 EPUB 的处理方式，之后同方向页面将沿用此选择。</p>
+            <p>这本书使用从右至左的竖排阅读顺序。请选择电子书的处理方式，之后同方向页面将沿用此选择。</p>
             <div className="choice-list">
               <button type="button" onClick={() => chooseVerticalMode("preserve")}>
                 <span className="choice-icon"><BookOpen size={21} /></span>
@@ -995,10 +1013,10 @@ export default function App() {
             <button type="button" className="modal-close" aria-label="关闭使用指南" onClick={() => setHelpOpen(false)}><X size={19} /></button>
             <span className="modal-icon"><Sailboat size={26} /></span>
             <span className="eyebrow">QUICK GUIDE</span>
-            <h2 id="help-title">三步，把 PDF 变成 EPUB</h2>
+            <h2 id="help-title">三步，把 PDF 变成电子书</h2>
             <div className="guide-step"><span>1</span><div><h3>选择一本书</h3><p>拖入 PDF 或点击选择。页舟会检查页数、文字层和封面，全程在本地完成。</p></div></div>
             <div className="guide-step"><span>2</span><div><h3>确认智能转换设置</h3><p><strong>智能</strong>会结合文字层、飞桨 OCR 和 PP-DocLayoutV3：纯文字页重排，安全插图页保留裁剪插图，表格、公式或复杂页面保留原版。竖版与简繁体也可在转换前设置。</p></div></div>
-            <div className="guide-step"><span>3</span><div><h3>准备模型，完成后下载</h3><p>若所需模型尚未缓存，点击<strong>开始转换</strong>会自动打开“模型与缓存”，准备完成后继续转换。转换完成后，点击结果区的大按钮即可保存 EPUB。</p></div></div>
+            <div className="guide-step"><span>3</span><div><h3>准备模型，完成后下载</h3><p>若所需模型尚未缓存，点击<strong>开始转换</strong>会自动打开“模型与缓存”，准备完成后继续转换。转换完成后，点击结果区的大按钮即可保存电子书。</p></div></div>
             <div className="guide-tip"><AlertTriangle size={17} /><p>大文件转换会占用较多内存，建议关闭其他标签页。扫描书建议从 120 DPI 开始，确认效果后再尝试更高清晰度。</p></div>
             <button type="button" className="primary-button modal-done" onClick={() => setHelpOpen(false)}>知道了 <ArrowRight size={16} /></button>
           </section>

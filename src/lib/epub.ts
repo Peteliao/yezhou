@@ -4,6 +4,7 @@ import type {
   ConversionProgress,
   ConversionResult,
   ConversionSettings,
+  EbookFormat,
   PdfAnalysis,
   TocEntry,
 } from "../types";
@@ -36,6 +37,7 @@ import {
 } from "./layout";
 import type { PageOcrEngine } from "./ocr";
 import { convertedLanguage, createScriptConverter, type ScriptConverter } from "./script";
+import { EBOOK_FORMATS, convertEpubToFormat } from "./ebook-formats";
 
 type OcrModule = typeof import("./ocr");
 
@@ -81,14 +83,14 @@ export function escapeXml(value: string): string {
     .replace(/'/g, "&apos;");
 }
 
-function safeFilename(title: string): string {
+function safeFilename(title: string, extension = EBOOK_FORMATS.epub.extension): string {
   const name = cleanXml(title)
     .replace(/[\\/:*?"<>|]/g, "-")
     .replace(/\s+/g, " ")
     .replace(/[. ]+$/g, "")
     .slice(0, 90)
     .trim();
-  return `${name || "converted-book"}.epub`;
+  return `${name || "converted-book"}${extension}`;
 }
 
 function chapterTitle(start: number, end: number): string {
@@ -776,7 +778,7 @@ async function addHybridBook(
   return { entries: sections, manifest: manifest.join("\n"), spine: spine.join("\n"), warnings, mode, pageCount: totalPages, coverImage };
 }
 
-export async function convertPdfToEpub(
+export async function convertPdfToEbook(
   file: File,
   settings: ConversionSettings,
   analysis: PdfAnalysis,
@@ -830,13 +832,31 @@ export async function convertPdfToEpub(
       : null;
     zip.file("OEBPS/content.opf", opfDocument(identifier, settings.title, settings.author, settings.language, modified, result.manifest, result.spine, result.mode === "image", settings.includeCover, coverHref, file.name), { compression: "DEFLATE" });
 
-    onProgress({ stage: "packaging", percent: 86, currentPage: entries.length, totalPages: entries.length, message: "正在打包 EPUB" });
-    const blob = await zip.generateAsync(
+    onProgress({ stage: "packaging", percent: 86, currentPage: entries.length, totalPages: entries.length, message: "正在整理电子书内容" });
+    const epubBlob = await zip.generateAsync(
       { type: "blob", mimeType: "application/epub+zip", compression: "DEFLATE", compressionOptions: { level: 3 }, streamFiles: false },
-      (metadata) => onProgress({ stage: "packaging", percent: 86 + metadata.percent * 0.14, currentPage: entries.length, totalPages: entries.length, message: `正在压缩 EPUB · ${Math.round(metadata.percent)}%` }),
+      (metadata) => onProgress({ stage: "packaging", percent: 86 + metadata.percent * 0.08, currentPage: entries.length, totalPages: entries.length, message: `正在压缩内容 · ${Math.round(metadata.percent)}%` }),
     );
+    const format: EbookFormat = settings.outputFormat;
+    const exported = format === "epub"
+      ? { blob: epubBlob, warnings: [] }
+      : await convertEpubToFormat(epubBlob, format, {
+        title: settings.title,
+        author: settings.author,
+        language: settings.language,
+      }, onProgress, signal);
+    warnings.push(...exported.warnings);
     onProgress({ stage: "done", percent: 100, currentPage: result.pageCount, totalPages: result.pageCount, message: "转换完成" });
-    return { blob, filename: safeFilename(settings.title), size: blob.size, pageCount: result.pageCount, mode: result.mode, chapters: entries, warnings };
+    return {
+      blob: exported.blob,
+      filename: safeFilename(settings.title, EBOOK_FORMATS[format].extension),
+      size: exported.blob.size,
+      pageCount: result.pageCount,
+      mode: result.mode,
+      format,
+      chapters: entries,
+      warnings,
+    };
   } finally {
     let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
