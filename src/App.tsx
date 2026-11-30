@@ -52,12 +52,23 @@ import type {
   ConversionResult,
   ConversionSettings,
   EbookFormat,
+  PageQualityFlag,
   PdfAnalysis,
 } from "./types";
 
 type Phase = "empty" | "analyzing" | "ready" | "converting" | "result";
 type ModelKey = "ocr-tiny" | "ocr-mobile" | "layout";
 const OUTPUT_FORMATS: EbookFormat[] = ["epub", "fb2", "html", "txt"];
+const ROUTE_LABELS = { native: "原生", ocr: "OCR", mixed: "混合", complex: "复杂" } as const;
+const QUALITY_FLAG_LABELS: Record<PageQualityFlag, string> = {
+  "native-low-quality": "原生文本质量偏低",
+  "native-glyph-anomalies": "检测到异常字符或重复",
+  "ocr-low-confidence": "OCR 存在低置信文字",
+  "layout-fallback": "版面分析已降级",
+  "ocr-fallback": "OCR 已降级",
+  "empty-text": "未提取到文字",
+  "page-error": "页面处理异常",
+};
 
 const INITIAL_PROGRESS: ConversionProgress = {
   stage: "idle",
@@ -902,6 +913,11 @@ export default function App() {
                         耗时 · 解析 {formatDuration(result.metrics.timings.parseMs)} · 版面 {formatDuration(result.metrics.timings.layoutMs)} · OCR {formatDuration(result.metrics.timings.ocrMs)} · 渲染 {formatDuration(result.metrics.timings.renderMs)} · 打包 {formatDuration(result.metrics.timings.packagingMs)}
                       </div>
                     )}
+                    {result.metrics.pageDiagnostics.length > 0 && (
+                      <div className="result-metrics">
+                        页面路由 · 原生 {result.metrics.pageDiagnostics.filter((page) => page.route === "native").length} · OCR {result.metrics.pageDiagnostics.filter((page) => page.route === "ocr").length} · 混合 {result.metrics.pageDiagnostics.filter((page) => page.route === "mixed").length} · 复杂 {result.metrics.pageDiagnostics.filter((page) => page.route === "complex").length} · 版面 {result.metrics.pageDiagnostics.filter((page) => page.layoutAnalyzed).length} 页 · 预取 {result.metrics.prefetchedPages} 页
+                      </div>
+                    )}
                     <a className="primary-button download-button" href={downloadUrl} download={result.filename}><Download size={19} /> 下载 {resultFormatLabel}</a>
                     <button type="button" className="secondary-button adjust-button" onClick={() => setPhase("ready")}><RotateCcw size={15} /> 调整设置</button>
                     <span className="download-hint"><FolderDown size={14} /> 文件已在本地生成，点击后由浏览器保存</span>
@@ -937,6 +953,19 @@ export default function App() {
             {phase === "result" && result && (
               <div className="result-details">
                 {result.warnings.length > 0 && <div className="warning-note"><AlertTriangle size={15} />{result.warnings.join("；")}</div>}
+                {result.metrics.pageDiagnostics.some((page) => page.flags.length > 0) && (
+                  <details className="toc-preview diagnostics-preview">
+                    <summary>质量复核 <span>{result.metrics.pageDiagnostics.filter((page) => page.flags.length > 0).length} 页需要关注</span><ChevronDown size={15} /></summary>
+                    <ol>
+                      {result.metrics.pageDiagnostics.filter((page) => page.flags.length > 0).map((page) => (
+                        <li key={page.pageNumber}>
+                          <span>{String(page.pageNumber).padStart(2, "0")}</span>
+                          <div>{page.flags.map((flag) => QUALITY_FLAG_LABELS[flag]).join(" · ")}<small>{ROUTE_LABELS[page.route]}页{page.ocrConfidence > 0 ? ` · OCR 置信度 ${Math.round(page.ocrConfidence * 100)}%` : ""}</small></div>
+                        </li>
+                      ))}
+                    </ol>
+                  </details>
+                )}
                 <details className="toc-preview">
                   <summary>预览目录 <span>{result.chapters.length} 个目录项</span><ChevronDown size={15} /></summary>
                   <ol>{result.chapters.map((chapter, index) => <li key={`${chapter.file}-${index}`}><span>{String(index + 1).padStart(2, "0")}</span>{chapter.title}<small>源 PDF 第 {chapter.page} 页</small></li>)}</ol>

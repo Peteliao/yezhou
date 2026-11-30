@@ -675,13 +675,70 @@ export function textSimilarity(first: string, second: string): number {
   return 1 - previous[b.length] / Math.max(a.length, b.length);
 }
 
-export function textQuality(text: string, source: AlgorithmLine["source"] = "native"): number {
-  if (!meaningfulLength(text)) return 0;
-  if (source === "fallback") return 0.45;
-  const invalid = text.match(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffd]/g)?.length ?? 0;
-  const spaces = text.match(/\s/g)?.length ?? 0;
+export interface TextQualityReport {
+  score: number;
+  printableRatio: number;
+  glyphAnomalyRate: number;
+  repeatedCharRatio: number;
+  whitespaceRatio: number;
+}
+
+export function inspectTextQuality(text: string, source: AlgorithmLine["source"] = "native"): TextQualityReport {
+  let length = 0;
+  let invalid = 0;
+  let spaces = 0;
+  let repeated = 0;
+  let runLength = 0;
+  let previous = "";
+  for (const character of text) {
+    length += 1;
+    const codePoint = character.codePointAt(0)!;
+    if (codePoint <= 0x08 || codePoint === 0x0b || codePoint === 0x0c
+      || (codePoint >= 0x0e && codePoint <= 0x1f) || (codePoint >= 0x7f && codePoint <= 0x9f)
+      || codePoint === 0xfffd || (codePoint >= 0xe000 && codePoint <= 0xf8ff)
+      || (codePoint >= 0xf0000 && codePoint <= 0xffffd) || (codePoint >= 0x100000 && codePoint <= 0x10fffd)) {
+      invalid += 1;
+    }
+    if (/\s/u.test(character)) {
+      spaces += 1;
+      if (runLength >= 4) repeated += runLength;
+      previous = "";
+      runLength = 0;
+    } else if (character === previous) {
+      runLength += 1;
+    } else {
+      if (runLength >= 4) repeated += runLength;
+      previous = character;
+      runLength = 1;
+    }
+  }
+  if (runLength >= 4) repeated += runLength;
+  const divisor = Math.max(1, length);
+  const glyphAnomalyRate = invalid / divisor;
+  const repeatedCharRatio = repeated / divisor;
+  const whitespaceRatio = spaces / divisor;
   const isolated = text.match(/(^|\s)[^\w\u3400-\u9fff\u3040-\u30ff가-힣](\s|$)/g)?.length ?? 0;
-  return clamp(0.96 - invalid / Math.max(1, text.length) * 2.5 - Math.max(0, spaces / Math.max(1, text.length) - 0.25) * 0.3 - isolated * 0.008, 0.2, 0.99);
+  const score = !meaningfulLength(text)
+    ? 0
+    : source === "fallback"
+      ? 0.45
+      : clamp(
+        0.96 - glyphAnomalyRate * 2.5 - repeatedCharRatio * 0.35
+        - Math.max(0, whitespaceRatio - 0.25) * 0.3 - isolated * 0.008,
+        0.2,
+        0.99,
+      );
+  return {
+    score,
+    printableRatio: length ? 1 - glyphAnomalyRate : 0,
+    glyphAnomalyRate,
+    repeatedCharRatio,
+    whitespaceRatio,
+  };
+}
+
+export function textQuality(text: string, source: AlgorithmLine["source"] = "native"): number {
+  return inspectTextQuality(text, source).score;
 }
 
 function chooseMergedLine(native: AlgorithmLine, ocr: AlgorithmLine, similarity: number): AlgorithmLine {

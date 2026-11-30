@@ -5,6 +5,7 @@ import {
   classifyTextOrientation,
   estimateEffectiveDpi,
   hungarianAssignment,
+  inspectTextQuality,
   intersectionOverUnion,
   isHeadingLine,
   isVerticalOcrBox,
@@ -165,6 +166,23 @@ test("heading detection rejects ordinary bold body sentences", () => {
   assert.equal(isHeadingLine(line("这是一段加粗的正文而不是标题", 0.1, 0.2, 0.7, { bold: true }), 12), false);
   assert.equal(isHeadingLine(line("短标题", 0.3, 0.2, 0.4, { bold: true, centered: true, fontSize: 13 }), 12), true);
   assert.ok(textQuality("乱码\uFFFD文本") < textQuality("正常文本"));
+});
+
+test("text quality exposes glyph anomalies and abnormal repetition without rewriting text", () => {
+  const normal = inspectTextQuality("这是一段正常的原生文本，包含标点和数字 123。");
+  const broken = inspectTextQuality(`乱码${"\uFFFD".repeat(20)}文本`);
+  const repeated = inspectTextQuality("啊".repeat(200));
+  const indented = inspectTextQuality(`${" ".repeat(40)}正常段落文本`);
+  assert.ok(normal.score >= 0.95);
+  assert.equal(indented.repeatedCharRatio, 0);
+  assert.equal(normal.glyphAnomalyRate, 0);
+  assert.equal(inspectTextQuality("").printableRatio, 0);
+  assert.ok(broken.glyphAnomalyRate > 0.5);
+  assert.ok(broken.printableRatio < 0.5);
+  assert.ok(repeated.repeatedCharRatio > 0.95);
+  assert.ok(repeated.score < normal.score);
+  assert.equal(routePage({ nativeLength: 200, nativeQuality: repeated.score, hasImage: false, imageAreaRatio: 0 }), "mixed");
+  assert.equal(pageNeedsOcr("mixed", 200, repeated.score), true);
 });
 
 test("figure captions are assigned one-to-one", () => {

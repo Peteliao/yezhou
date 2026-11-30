@@ -7,6 +7,7 @@ import type {
   ConversionSettings,
   ConversionStageTimings,
   EbookFormat,
+  PageDiagnostic,
   PdfAnalysis,
   PdfPageProfile,
   TocEntry,
@@ -28,6 +29,7 @@ import {
   throwIfAborted,
   type EmbeddedPageImage,
   type PdfLine,
+  type PdfPageAnalysis,
   type PdfTextPage,
 } from "./pdf";
 import {
@@ -101,12 +103,27 @@ const EMPTY_METRICS: ConversionMetrics = {
   averageOcrMs: 0,
   layoutFallbackPages: 0,
   ocrFallbackPages: 0,
+  prefetchedPages: 0,
+  pageDiagnostics: [],
   timings: EMPTY_TIMINGS,
 };
 
 function createEmptyMetrics(): ConversionMetrics {
-  return { ...EMPTY_METRICS, timings: { ...EMPTY_TIMINGS } };
+  return { ...EMPTY_METRICS, pageDiagnostics: [], timings: { ...EMPTY_TIMINGS } };
 }
+
+function releaseCanvas(canvas: HTMLCanvasElement | null): void {
+  if (!canvas) return;
+  canvas.width = 1;
+  canvas.height = 1;
+}
+
+interface PrefetchedPage {
+  page: PDFPageProxy;
+  profiled: PdfPageAnalysis;
+  profileMs: number;
+}
+
 const OCR_TEXT_LABELS = new Set([
   "abstract", "algorithm", "aside_text", "content", "doc_title", "footnote",
   "paragraph_title", "reference", "reference_content", "table", "formula", "text", "vision_footnote", "figure_title",
@@ -794,12 +811,15 @@ async function addHybridBook(
   let hasImage = false;
   let coverImage: BookResult["coverImage"] = null;
   const metrics = createEmptyMetrics();
+  let activePageDiagnostic: PageDiagnostic | null = null;
   const measure = async <T>(stage: keyof ConversionStageTimings, task: () => Promise<T>): Promise<T> => {
     const startedAt = performance.now();
     try {
       return await task();
     } finally {
-      metrics.timings[stage] += performance.now() - startedAt;
+      const elapsedMs = performance.now() - startedAt;
+      metrics.timings[stage] += elapsedMs;
+      if (activePageDiagnostic) activePageDiagnostic.timings[stage] += elapsedMs;
     }
   };
   const ocrRuns: Array<{ confidence: number; elapsedMs: number }> = [];
@@ -1065,6 +1085,24 @@ async function addHybridBook(
     };
   };
 
+  const prefetchPage = (targetPageNumber: number): Promise<PrefetchedPage | null> => {
+    if (targetPageNumber > totalPages) return Promise.resolve(null);
+    const promise = (async (): Promise<PrefetchedPage> => {
+      const startedAt = performance.now();
+      const nextPage = await doc.getPage(targetPageNumber);
+      try {
+        const profiled = await profilePdfPage(nextPage, targetPageNumber, signal);
+        return { page: nextPage, profiled, profileMs: performance.now() - startedAt };
+      } catch (error) {
+        nextPage.cleanup();
+        throw error;
+      }
+    })();
+    void promise.catch(() => undefined);
+    return promise;
+  };
+
+  let pendingPage: Promise<PrefetchedPage | null> | null = prefetchPage(1);
   try {
     for (let pageNumber = 1; pageNumber <= totalPages; pageNumber += 1) {
       throwIfAborted(signal);
@@ -1073,6 +1111,21 @@ async function addHybridBook(
       let ocrCanvas: HTMLCanvasElement | null = null;
       let exportCanvas: HTMLCanvasElement | null = null;
       let embeddedImages: EmbeddedPageImage[] = [];
+      const diagnostic: PageDiagnostic = {
+        pageNumber,
+        route: "native",
+        needsOcr: false,
+        layoutAnalyzed: false,
+        mode: "image",
+        nativeLength: 0,
+        nativeQuality: 0,
+        ocrConfidence: 0,
+        lowConfidenceLines: 0,
+        prefetched: pageNumber > 1,
+        flags: [],
+        timings: { ...EMPTY_TIMINGS },
+      };
+      activePageDiagnostic = diagnostic;
       try {
         layoutProgressFloor = 13 + (pageNumber - 1) / totalPages * 70;
         onProgress({
@@ -1082,12 +1135,35 @@ async function addHybridBook(
           totalPages,
           message: `正在分析页面 · 第 ${pageNumber} / ${totalPages} 页`,
         });
-        page = await doc.getPage(pageNumber);
+        const currentPromise = pendingPage;
+        pendingPage = null;
+        let current: PrefetchedPage | null;
+        try {
+          current = await currentPromise;
+        } catch (error) {
+          if (!signal?.aborted) pendingPage = prefetchPage(pageNumber + 1);
+          throw error;
+        }
+        if (!current) {
+          pendingPage = prefetchPage(pageNumber + 1);
+          throw new Error("无法读取当前 PDF 页面");
+        }
+        page = current.page;
+        metrics.timings.parseMs += current.profileMs;
+        diagnostic.timings.parseMs += current.profileMs;
+        if (diagnostic.prefetched) metrics.prefetchedPages += 1;
+        pendingPage = prefetchPage(pageNumber + 1);
         const pdfPage = page;
-        const profiled = await measure("parseMs", () => profilePdfPage(pdfPage, pageNumber, signal));
+        const profiled = current.profiled;
         let textPage = applyOutlineHeadings([profiled.textPage], analysis.outline)[0];
         const profile = profiled.profile;
+        diagnostic.route = profile.route;
+        diagnostic.nativeLength = profile.nativeLength;
+        diagnostic.nativeQuality = profile.nativeQuality;
+        if (profile.nativeLength >= 24 && profile.nativeQuality < 0.68) diagnostic.flags.push("native-low-quality");
+        if (profile.glyphAnomalyRate >= 0.01 || profile.repeatedCharRatio >= 0.02) diagnostic.flags.push("native-glyph-anomalies");
         const needsOcr = settings.ocr && pageNeedsOcr(profile.route, profile.nativeLength, profile.nativeQuality);
+        diagnostic.needsOcr = needsOcr;
         const ocrDpi = needsOcr
           ? chooseOcrDpi(profile.sourceDpi ?? analysis.recommendedOcrDpi, globalBodySize, 0)
           : settings.dpi;
@@ -1137,7 +1213,7 @@ async function addHybridBook(
           try {
             let layoutPage: Awaited<ReturnType<typeof detectLayoutPage>>;
             try {
-              layoutPage = await measure("layoutMs", () => detectLayoutPage(layoutDetector, pdfPage, pageNumber, layoutCanvas, signal, textPage));
+              layoutPage = await measure("layoutMs", () => detectLayoutPage(layoutDetector, pdfPage, pageNumber, layoutCanvas ?? undefined, signal, textPage));
             } catch (error) {
               throwIfAborted(signal);
               if (isAbortError(error)) throw error;
@@ -1154,8 +1230,9 @@ async function addHybridBook(
               detector = null;
               const fallbackDetector = await createLayoutDetector(reportLayoutProgress, totalPages, signal, "wasm");
               detector = fallbackDetector;
-              layoutPage = await measure("layoutMs", () => detectLayoutPage(fallbackDetector, pdfPage, pageNumber, layoutCanvas, signal, textPage));
+              layoutPage = await measure("layoutMs", () => detectLayoutPage(fallbackDetector, pdfPage, pageNumber, layoutCanvas ?? undefined, signal, textPage));
             }
+            diagnostic.layoutAnalyzed = true;
             textPage = layoutPage.textPage;
             regions = layoutPage.regions;
             layoutFailureCount = 0;
@@ -1163,6 +1240,7 @@ async function addHybridBook(
             throwIfAborted(signal);
             if (isAbortError(error)) throw error;
             pageLayoutFailed = true;
+            diagnostic.flags.push("layout-fallback");
             metrics.layoutFallbackPages += 1;
             layoutFailureCount += 1;
             if (layoutFailureCount >= 3) {
@@ -1175,6 +1253,11 @@ async function addHybridBook(
               layoutWarningAdded = true;
             }
           }
+        }
+        if (layoutCanvas !== ocrCanvas) {
+          releaseCanvas(layoutCanvas);
+          if (layoutCanvas) canvases.delete(layoutCanvas);
+          layoutCanvas = null;
         }
 
         let lines = textPage.lines;
@@ -1248,6 +1331,9 @@ async function addHybridBook(
                 }
               }
               metrics.ocrPages += 1;
+              diagnostic.ocrConfidence = run.metrics.averageConfidence ?? 0;
+              diagnostic.lowConfidenceLines = run.lowConfidenceLines.length;
+              if (diagnostic.lowConfidenceLines > 0) diagnostic.flags.push("ocr-low-confidence");
               ocrRuns.push({ confidence: run.metrics.averageConfidence ?? 0, elapsedMs: run.metrics.totalMs });
               ocrFailureCount = 0;
             } catch (error) {
@@ -1275,6 +1361,9 @@ async function addHybridBook(
                 const useRegions = !fullPageScan && regions.some((region) => OCR_TEXT_LABELS.has(region.label));
                 const retried = await recognizeWithEngine(engine, retry.canvas, textPage, regions, profile, useRegions);
                 lines = retried.lines;
+                diagnostic.ocrConfidence = retried.metrics.averageConfidence ?? 0;
+                diagnostic.lowConfidenceLines = retried.lowConfidenceLines.length;
+                if (diagnostic.lowConfidenceLines > 0) diagnostic.flags.push("ocr-low-confidence");
                 metrics.ocrPages += 1;
                 ocrRuns.push({ confidence: retried.metrics.averageConfidence ?? 0, elapsedMs: retried.metrics.totalMs });
                 ocrFailureCount = 0;
@@ -1282,6 +1371,7 @@ async function addHybridBook(
                 throwIfAborted(signal);
                 if (isAbortError(retryError) || isMemoryError(retryError)) throw retryError;
                 metrics.ocrFallbackPages += 1;
+                diagnostic.flags.push("ocr-fallback");
                 ocrFailureCount += 1;
                 if (ocrFailureCount >= 3 || isMemoryError(error)) {
                   ocrFailed = true;
@@ -1297,8 +1387,16 @@ async function addHybridBook(
             }
           } else {
             metrics.ocrFallbackPages += 1;
+            diagnostic.flags.push("ocr-fallback");
           }
-          metrics.timings.ocrMs += performance.now() - ocrStartedAt;
+          const ocrElapsedMs = performance.now() - ocrStartedAt;
+          metrics.timings.ocrMs += ocrElapsedMs;
+          diagnostic.timings.ocrMs += ocrElapsedMs;
+        }
+        if (ocrCanvas) {
+          releaseCanvas(ocrCanvas);
+          canvases.delete(ocrCanvas);
+          ocrCanvas = null;
         }
 
         let normalizedPage: PdfTextPage = { ...textPage, lines };
@@ -1340,6 +1438,8 @@ async function addHybridBook(
           warnings.push("部分竖版页无法安全重排并保留插图，已保留原版页面与横排文字层。");
           layoutWarningAdded = true;
         }
+        diagnostic.mode = mode;
+        if (!hasText) diagnostic.flags.push("empty-text");
 
         let figures: FigureAsset[] = [];
         const hasFigureBlocks = plan?.blocks.some((block) => block.kind !== "text" && block.kind !== "caption") ?? false;
@@ -1376,6 +1476,10 @@ async function addHybridBook(
             await collectFigure({ kind: "figure", readingOrder: figures.length, region, caption: "" });
           }
         };
+        const releaseEmbeddedImages = () => {
+          for (const image of new Set(embeddedImages.map((entry) => entry.canvas))) releaseCanvas(image);
+          embeddedImages = [];
+        };
         if (mode === "reflow" && plan) {
           try {
             for (const block of plan.blocks) {
@@ -1397,6 +1501,12 @@ async function addHybridBook(
             figures = [];
           }
         }
+        if (mode === "reflow") {
+          releaseCanvas(exportCanvas);
+          if (exportCanvas) canvases.delete(exportCanvas);
+          exportCanvas = null;
+          releaseEmbeddedImages();
+        }
         for (const figure of figures) {
           if (figureManifest.has(figure.file)) continue;
           figureManifest.add(figure.file);
@@ -1412,6 +1522,10 @@ async function addHybridBook(
           const exportWidth = exportCanvas.width;
           const exportHeight = exportCanvas.height;
           const imageBlob = await canvasToBlob(exportCanvas, "image/jpeg", settings.quality);
+          releaseCanvas(exportCanvas);
+          canvases.delete(exportCanvas);
+          exportCanvas = null;
+          releaseEmbeddedImages();
           hasImage = true;
           zip.file(`OEBPS/${imageHref}`, imageBlob, { compression: "STORE" });
           zip.file(`OEBPS/${pageFile}`, imagePageXhtml(settings.title, pageNumber, exportWidth, exportHeight, lines, settings.language, preserveVertical, figures), { compression: "DEFLATE" });
@@ -1432,6 +1546,7 @@ async function addHybridBook(
       } catch (error) {
         throwIfAborted(signal);
         if (isAbortError(error) || isMemoryError(error)) throw error;
+        diagnostic.flags.push("page-error");
         warnings.push(`第 ${pageNumber} 页处理失败，已用空白占位页隔离该错误。`);
         const pageFile = `text/page-${String(pageNumber).padStart(4, "0")}.xhtml`;
         zip.file(`OEBPS/${pageFile}`, `${XML_DECLARATION}
@@ -1453,13 +1568,23 @@ async function addHybridBook(
           image.height = 1;
         }
         page?.cleanup();
-        for (const canvas of canvases) {
-          canvas.width = 1;
-          canvas.height = 1;
-        }
+        for (const canvas of canvases) releaseCanvas(canvas);
+        metrics.pageDiagnostics.push(diagnostic);
+        activePageDiagnostic = null;
       }
     }
   } finally {
+    activePageDiagnostic = null;
+    const pending = pendingPage;
+    pendingPage = null;
+    if (pending) {
+      try {
+        const prefetched = await pending;
+        prefetched?.page.cleanup();
+      } catch {
+        void 0;
+      }
+    }
     if (ocrModule) await ocrModule.disposeOcrEngine(ocrEngine);
     await disposeLayoutDetector(detector);
   }

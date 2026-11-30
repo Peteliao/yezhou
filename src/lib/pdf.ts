@@ -8,6 +8,7 @@ import type { TextContent } from "pdfjs-dist/types/src/display/api";
 import type { PdfAnalysis, PdfFigureRegion, PdfKind, PdfOutlineEntry, PdfPageProfile, PdfRegionProfile } from "../types";
 import {
   chooseOcrDpi,
+  inspectTextQuality,
   isHeadingLine as isHeadingLineAlgorithm,
   isVerticalTextItem,
   linesToParagraphs as linesToParagraphsAlgorithm,
@@ -783,7 +784,8 @@ export async function profilePdfPage(
   }
   const text = textPage.lines.map((line) => line.text).join("\n");
   const nativeLength = meaningfulLength(text);
-  const nativeQuality = textQuality(text);
+  const quality = inspectTextQuality(text);
+  const nativeQuality = quality.score;
   const imageObjects = new Map<string, Promise<PdfImageObject | null>>();
   const imageInfo = await inspectPageImages(page, nativeLength, content, textPage, signal, operatorList, imageObjects);
   const route = routePage({ nativeLength, nativeQuality, ...imageInfo });
@@ -797,6 +799,9 @@ export async function profilePdfPage(
       route,
       nativeLength,
       nativeQuality,
+      printableRatio: quality.printableRatio,
+      glyphAnomalyRate: quality.glyphAnomalyRate,
+      repeatedCharRatio: quality.repeatedCharRatio,
       ...imageInfo,
       hasVerticalText: pageHasVerticalText(textPage),
     },

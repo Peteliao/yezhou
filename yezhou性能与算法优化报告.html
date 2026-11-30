@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>页舟（yezhou）性能与算法优化报告</title>
+<style>
+:root{--bg:#f4f6fa;--card:#fff;--ink:#172033;--muted:#5d687c;--line:#e3e8f0;--blue:#315efb;--green:#087f5b;--orange:#b45309}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+header{background:linear-gradient(125deg,#101a32,#233c72);color:#fff;padding:48px max(22px,calc((100% - 1050px)/2)) 42px}
+header h1{font-size:32px;line-height:1.25;margin:12px 0}header p{color:#d8e2ff;max-width:850px}.eyebrow{letter-spacing:.12em;font-size:12px;color:#9fb8ff}
+main{max-width:1050px;margin:26px auto;padding:0 18px}.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:24px;margin:18px 0;box-shadow:0 4px 18px #18294a08}
+h2{font-size:22px;margin:0 0 14px}h3{font-size:17px;margin:20px 0 8px}p{margin:8px 0}.muted,small{color:var(--muted)}.pill{display:inline-block;padding:3px 9px;border-radius:20px;background:#edf2ff;color:#3152c8;font-size:12px;margin:3px}
+table{width:100%;border-collapse:collapse;margin:12px 0;font-size:14px}th,td{text-align:left;padding:10px;border-bottom:1px solid var(--line);vertical-align:top}th{background:#f7f9fc}
+.callout{border-left:4px solid var(--blue);padding:12px 16px;background:#f1f5ff;border-radius:6px;margin:14px 0}.warn{border-left-color:#d97706;background:#fff8eb}.good{border-left-color:#0a8a62;background:#effaf5}
+code{background:#f0f3f8;padding:2px 5px;border-radius:4px;font-family:ui-monospace,monospace;font-size:.92em}pre{white-space:pre-wrap;background:#111b2d;color:#e8efff;padding:16px;border-radius:9px;overflow:auto;font-size:13px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}.metric{background:#f7f9fd;border:1px solid var(--line);border-radius:10px;padding:14px}.metric b{display:block;font-size:21px}
+a{color:#315efb;text-decoration:none}a:hover{text-decoration:underline}ul,ol{padding-left:22px}li{margin:5px 0}.priority{font-weight:700;color:#b45309}
+footer{color:var(--muted);text-align:center;padding:25px;font-size:12px}
+@media(max-width:600px){header{padding:32px 20px}header h1{font-size:26px}.card{padding:17px}table{display:block;overflow-x:auto}}
+@media print{body{background:#fff}.card{box-shadow:none;break-inside:avoid}header{background:#17294e!important;print-color-adjust:exact}}
+</style></head>
+<body>
+<header><div class="eyebrow">ENGINEERING REVIEW · 2026.11</div><h1>页舟（yezhou）<br>性能与算法优化报告</h1>
+<p>目标：在纯前端、本地处理和转换质量不下降的约束下，降低 PDF → EPUB 的总耗时、峰值内存与重复推理；重点覆盖页面路由、OCR、版面分析、阅读顺序、质量控制和 EPUB 重建。</p>
+<p><span class="pill">纯前端 PWA</span><span class="pill">PaddleOCR</span><span class="pill">PP-DocLayoutV3</span><span class="pill">WebGPU / WASM</span><span class="pill">质量优先的自适应流水线</span></p></header>
+<main>
+<section class="card"><h2>一、执行摘要</h2>
+<div class="grid">
+<div class="metric"><b>最高优先级</b>页面级智能路由：避免所有页面走同一套重模型</div>
+<div class="metric"><b>最大潜力</b>并行流水线：渲染、文本提取、OCR、版面分析解耦</div>
+<div class="metric"><b>质量关键</b>置信度 + 结构一致性 + 页面抽样复核</div>
+<div class="metric"><b>工程底座</b>Worker 池、内存背压、缓存与可复现基准</div>
+</div>
+<div class="callout good"><b>核心判断：</b>不要把“速度优化”理解为降低 DPI、缩小模型或减少识别步骤。优先减少不必要的工作：原生文本页不 OCR、简单页面不跑重版面模型、仅对低置信区域二次识别，并让互不依赖的阶段并行。</div>
+<p>项目 README 显示，页舟已具备文字版/扫描版/混合版识别、PP-OCRv6 tiny 与 PP-OCRv5 mobile、PP-DocLayoutV3、Tesseract 兜底、WebGPU/WASM 回退、模型缓存校验，以及 EPUB/FB2/HTML/TXT 导出。以下方案建立在这些已公开能力之上。</p>
+</section>
+<section class="card"><h2>二、分析范围与重要说明</h2>
+<p>本报告依据公开仓库 README、模型清单、运行时配置与项目公开描述进行架构和算法评估。当前可读取的 GitHub 页面未能展开 <code>src/</code> 目录下的具体源码文件，因此不会伪称已逐行审计内部实现，也不虚构具体函数名、行号或已存在的缺陷。</p>
+<p>项目事实来源：<a href="https://github.com/Peteliao/yezhou" target="_blank">GitHub 仓库</a> · <a href="https://peteliao.github.io/yezhou/" target="_blank">在线体验</a>。落地前应将本报告建议与当前分支源码、设备实测结果逐项核对。</p>
+</section>
+<section class="card"><h2>三、建议的目标架构</h2>
+<pre>PDF 输入
+  │
+  ├─ 解析 / 页数与元数据 / 页面缩略特征
+  │
+  ├─ 页面分类器（轻量、确定性规则优先）
+  │    ├─ 原生文本质量足够 ──► 原生文本提取
+  │    ├─ 扫描页 / 无文本层 ──► OCR
+  │    └─ 混合页 / 复杂页 ───► 文本提取 + 区域 OCR
+  │
+  ├─ 版面路由
+  │    ├─ 简单单栏 ──► 几何排序 / 轻规则
+  │    └─ 多栏/表格/图文 ─► PP-DocLayoutV3
+  │
+  ├─ 质量门控（置信度、覆盖率、顺序、重复率）
+  │    └─ 仅对可疑页面/区域升级模型或重试
+  │
+  ├─ 语义结构恢复（标题、段落、页眉页脚、图注、章节）
+  │
+  └─ EPUB DOM / 资源打包 / 校验 / 导出</pre>
+<p>关键设计原则：页面是调度单位，区域是补救单位；重模型按需运行，低成本检测先行；质量门控必须能触发升级，而不是只输出一个分数。</p>
+</section>
+<section class="card"><h2>四、最值得做的 10 项优化</h2>
+<h3>1. 页面级自适应路由 <span class="priority">P0</span></h3>
+<p>目前 README 已说明会区分文字版、扫描版和混合版 PDF。建议将分类细化到每一页，并在混合页进一步细化到区域，避免整份 PDF 被单一策略处理。</p>
+<ul><li>抽取文本字符数、可打印字符比例、字体映射异常率、文本框覆盖面积。</li><li>检查页面图像覆盖率、文本框密度、文本层与渲染图像的一致性。</li><li>原生文本质量高：直接抽取；文本层稀疏：只 OCR 图像区域；文本层乱码：触发 OCR 替代。</li><li>不要仅凭“文本长度大于阈值”判定可用，需检测乱码、重复字符、阅读顺序和字体编码异常。</li></ul>
+<div class="callout"><b>预期收益：</b>对文字版 PDF，可把 OCR 与版面模型从主路径移除；混合 PDF 可显著减少全页重复识别。收益取决于文档类型，必须用真实语料测量。</div>
+<h3>2. OCR 与版面分析并行化 <span class="priority">P0</span></h3>
+<p>对扫描页，OCR 和版面分析若不互相依赖，可并行运行；对于需要区域裁剪的策略，则先做轻量检测，再按依赖关系调度。</p>
+<ul><li>页面渲染后同时进入 OCR 队列与布局队列。</li><li>使用有界 Worker 池，不要无限创建 Worker 或同时加载多份模型实例。</li><li>以设备能力决定并发：WebGPU 通常限制重模型并发，WASM 可按 CPU 核数保守设置。</li><li>采用背压：当图像缓存或待处理页面超过预算时暂停渲染，避免内存峰值暴涨。</li></ul>
+<h3>3. 两阶段版面分析 <span class="priority">P0</span></h3>
+<p>不要对每页都无差别调用 PP-DocLayoutV3。先用廉价特征判断页面复杂度：单栏、文本为主、图像少的页面采用几何规则；双栏、表格、公式、复杂插图或顺序不确定页面再调用布局模型。</p>
+<p>复杂度评分可组合：列边界候选数、文本框重叠率、图像/页面面积比、块密度、水平投影谷值、文本块阅读顺序冲突数。阈值需通过标注样本校准。</p>
+<h3>4. OCR 级联与局部重识别 <span class="priority">P0</span></h3>
+<p>先用 PP-OCRv6 tiny 处理普通页面；仅当质量门控不通过时，对失败页面或局部裁剪区域升级到 PP-OCRv5 mobile。不要把低置信度阈值设成唯一标准：小字号、竖排、低对比度、专有名词可能出现高置信错误。</p>
+<ul><li>按文本行/区域统计置信度分布，而非只看页面平均值。</li><li>低置信区域放大、轻度去噪或对比度增强后重识别。</li><li>重识别结果与原结果做候选比较；若文本差异大但两者置信度接近，标记为不确定，不要盲目覆盖。</li><li>Tesseract 继续作为引擎故障兜底，而非每个低分区域都无条件调用。</li></ul>
+<h3>5. 渲染分辨率自适应 <span class="priority">P1</span></h3>
+<p>统一高 DPI 会浪费算力和内存，统一低 DPI 又会伤害小字识别。建议按页面内容选择渲染倍率：普通正文页从中等分辨率起步；小字、脚注、密集表格、细线稿区域才局部高分辨率重渲染。保留原始页面坐标与缩放矩阵，确保 OCR 框可准确映射回 PDF 坐标。</p>
+<h3>6. 图像预处理按需执行 <span class="priority">P1</span></h3>
+<p>避免对所有页面固定执行灰度、二值化、锐化、去噪等处理。先检测倾斜、背景阴影、模糊、低对比度，再选择最小必要处理。保留未经处理的原图作为回退输入；过度二值化可能损失细笔画、浅色字和印刷网点。</p>
+<h3>7. 中文阅读顺序与分栏算法 <span class="priority">P1</span></h3>
+<p>阅读顺序不能简单按 y 再按 x 排序。推荐先聚类列，再在列内按行排序；对竖排中文则识别文字方向，按列从右向左、列内从上向下排序。通过区域图表达先后关系，使用拓扑排序；出现环或冲突时回退到布局模型结果或标记人工检查。</p>
+<ul><li>双栏：先识别列边界，再排序列内段落，避免左右栏交错。</li><li>页眉页脚：跨页重复位置 + 文本相似度联合判断，不要仅凭固定 y 坐标删除。</li><li>跨页段落：利用句末标点、缩进、字体样式和页面边缘位置进行续接。</li><li>图注与图片：依据空间邻近、编号模式和布局关系绑定，不应简单插入到最近文字段落。</li></ul>
+<h3>8. 增量缓存与断点续转 <span class="priority">P1</span></h3>
+<p>以 PDF 内容哈希、页码、渲染参数、模型版本、预处理版本、语言配置组成缓存键。缓存页面分类、OCR、布局结果与中间结构；只要输入页和算法版本未变，就不重复推理。模型或算法升级后仅失效相关缓存层。</p>
+<h3>9. EPUB 结构生成优化 <span class="priority">P1</span></h3>
+<p>将识别结果先统一成中间表示（IR），再分别生成 EPUB、FB2、HTML、TXT。IR 建议包含 block 类型、文本、bbox、阅读顺序、置信度、来源（native/OCR）、图片资源引用、样式属性。避免每种导出格式各自重新推断结构。</p>
+<h3>10. 质量门控与可解释报告 <span class="priority">P0</span></h3>
+<p>每页输出质量指标：文字覆盖率、平均/低分位置信度、异常字符比例、重复行比例、文本块重叠、阅读顺序冲突、图像遗漏风险。质量不达标时只升级相关页面，不让整本书无差别重跑。</p>
+</section>
+<section class="card"><h2>五、算法设计细节</h2>
+<h3>A. 页面路由评分（建议初版）</h3>
+<pre>features = {
+  nativeTextCoverage, printableRatio, glyphAnomalyRate,
+  imageCoverage, textBlockDensity, layoutComplexity,
+  orderConflict, smallTextRisk
+}
+
+if nativeTextCoverage is high
+   and printableRatio is high
+   and glyphAnomalyRate is low
+   and orderConflict is low:
+       route = NATIVE_EXTRACT
+else if nativeTextCoverage is low:
+       route = OCR_FULL_PAGE
+else:
+       route = HYBRID_REGION_OCR
+
+if layoutComplexity or orderConflict is high:
+       layout = PP_DOCLAYOUT
+else:
+       layout = GEOMETRY_RULES</pre>
+<p>不要直接照抄固定阈值。先收集至少覆盖文字版、扫描版、混合版、双栏、竖排、表格、低清扫描的代表性样本，再用标注结果校准阈值。</p>
+<h3>B. 局部升级策略</h3>
+<ol><li>轻量 OCR 输出行框、文本与置信度。</li><li>识别异常区域：低分位置信度过低、字符分布异常、行框严重重叠、文本与图像内容不一致。</li><li>对异常区域扩边裁剪，保留上下文，按需放大并做轻量预处理。</li><li>升级模型或调用备用引擎，仅处理该区域。</li><li>比较候选结果，并用语言规则、版面约束和跨行一致性选择；不确定结果保留标记。</li></ol>
+<h3>C. 中文文本纠错：规则优先，避免“自动改错”</h3>
+<p>建立分层纠错：Unicode/空白规范化 → 常见 OCR 混淆候选 → 词典与专名保护 → 跨行/跨页结构修复。仅在高确定性场景自动替换；涉及人名、地名、古文、繁体异体字、数字和公式时优先保留原文并提示。不要用通用语言模型或词频规则无条件“润色”OCR 文本。</p>
+<h3>D. 版面阅读顺序图</h3>
+<p>将页面块作为节点，空间关系（同列、同一行、包含、邻近、图注关联）作为边。先生成强约束边，再对弱约束边评分，最后拓扑排序。冲突边形成环时，降低弱边权重并重排；若仍冲突，升级版面模型。</p>
+</section>
+<section class="card"><h2>六、性能工程：浏览器端必须特别关注</h2>
+<table><tr><th>领域</th><th>建议</th><th>注意事项</th></tr>
+<tr><td>Worker 生命周期</td><td>模型实例复用；任务队列有界；空闲回收</td><td>避免重复初始化大模型、Worker 泄漏</td></tr>
+<tr><td>WebGPU</td><td>启动时探测能力，记录实际 provider；设备丢失时重建并回退</td><td>不能只判断 navigator.gpu 存在就认定推理一定走 GPU</td></tr>
+<tr><td>WASM</td><td>按设备内存与 CPU 能力配置线程；支持 SIMD 时选择对应构建</td><td>iOS/Safari 对内存与并发更敏感</td></tr>
+<tr><td>内存</td><td>页面完成后释放 ImageBitmap、Canvas backing store、临时张量</td><td>不要把整本 PDF 的全分辨率位图长期驻留内存</td></tr>
+<tr><td>调度</td><td>小批量流水线 + 背压；优先处理当前页面与关键路径</td><td>并发不是越高越快，GPU 争用会降低吞吐</td></tr>
+<tr><td>缓存</td><td>Cache Storage/IndexedDB 分层；校验模型和中间结果</td><td>设置容量上限、LRU 清理和版本失效策略</td></tr>
+<tr><td>取消</td><td>每页任务支持 AbortSignal/取消标记，安全释放资源</td><td>取消后不得把半成品写入正式缓存</td></tr></table>
+<h3>推荐流水线调度伪代码</h3>
+<pre>for each page in boundedQueue:
+  render(page) ─┬─ extractNativeText(page)
+                └─ inspectPageFeatures(page)
+
+  route = decideRoute(nativeText, features)
+
+  if route == NATIVE:
+      result = nativeText
+  else if route == HYBRID:
+      result = nativeText + OCR(missingRegions)
+  else:
+      result = OCR(page)
+
+  layout = simpleLayout(result, features)
+  if layout.uncertain:
+      layout = PPDocLayout(page)
+
+  quality = validate(result, layout)
+  if quality.failed:
+      result = targetedRecovery(page, quality.badRegions)
+
+  persistIntermediate(page, result, layout, quality)
+  releasePageBuffers()</pre>
+</section>
+<section class="card"><h2>七、质量不能牺牲：建立真正的基准测试</h2>
+<p>优化前先固定一套“黄金样本集”，每次修改模型、阈值、预处理、并发策略都跑同一套测试。建议至少包括：</p>
+<ul><li>原生文本 PDF（含字体映射异常、双栏、复杂段落）。</li><li>高清/低清扫描 PDF，中文简体、繁体、中英混排。</li><li>古籍竖排、横排混排、注释、页码与眉批。</li><li>表格、公式、插图、图注、脚注、跨页段落。</li><li>混合 PDF：部分页面有文本层、部分页面纯扫描。</li><li>超长 PDF 与大尺寸页面，用于内存、取消和断点恢复测试。</li></ul>
+<table><tr><th>指标</th><th>定义 / 目的</th><th>验收建议</th></tr>
+<tr><td>CER</td><td>字符错误率，中文 OCR 核心指标</td><td>相对基线不回退；分文档类型统计</td></tr>
+<tr><td>WER</td><td>词错误率，适合英文与混排</td><td>与 CER 一起看，避免单指标误导</td></tr>
+<tr><td>阅读顺序准确率</td><td>块顺序与人工标注一致程度</td><td>双栏、竖排单独统计</td></tr>
+<tr><td>结构保真</td><td>标题、段落、表格、图片、图注恢复情况</td><td>按元素类别统计召回与精确率</td></tr>
+<tr><td>页面耗时</td><td>p50/p95 与 pages/min</td><td>按设备、浏览器、模型后端分组</td></tr>
+<tr><td>峰值内存</td><td>转换期间 JS/WASM/GPU 资源峰值</td><td>重点覆盖 iPhone 与低内存设备</td></tr>
+<tr><td>冷启动</td><td>模型首次下载、解压、初始化时间</td><td>与缓存命中后的热启动分开统计</td></tr></table>
+<div class="callout warn"><b>不可接受的“提速”：</b>通过降低所有页面 DPI、跳过低置信区域、压缩图片质量、减少复杂页分析来换取更快速度，却没有 CER、结构保真和视觉回归测试。这些做法可能让速度数据变好、电子书质量变差。</div>
+</section>
+<section class="card"><h2>八、建议实施顺序（按收益 / 风险排序）</h2>
+<table><tr><th>阶段</th><th>任务</th><th>交付与验收</th></tr>
+<tr><td><b>第 1 阶段</b><br>基线与观测</td><td>增加分阶段耗时、后端、模型初始化、内存和质量指标；建立黄金样本集</td><td>可复现性能报告；每页可追踪耗时与路由原因</td></tr>
+<tr><td><b>第 2 阶段</b><br>低风险提速</td><td>Worker 复用、任务有界并发、资源释放、模型缓存复用、取消与背压</td><td>质量指标不变；冷/热启动与峰值内存改善</td></tr>
+<tr><td><b>第 3 阶段</b><br>算法路由</td><td>页面分类细化、混合页区域 OCR、简单页跳过重布局模型</td><td>对照全量基线，CER/结构指标不回退</td></tr>
+<tr><td><b>第 4 阶段</b><br>质量闭环</td><td>OCR 置信度门控、局部重识别、阅读顺序冲突检测、跨页修复</td><td>困难样本质量提升，普通页耗时不明显增加</td></tr>
+<tr><td><b>第 5 阶段</b><br>体验与扩展</td><td>断点续转、缓存复用、设备档位、转换质量报告、导出回归</td><td>大文件稳定；中断可恢复；多格式输出一致</td></tr></table>
+</section>
+<section class="card"><h2>九、建议新增的产品能力</h2>
+<ul><li><b>速度 / 质量档位：</b>默认“均衡（质量门控）”，另提供“高质量”和“快速预览”；快速预览必须明确提示可能存在的结构简化。</li><li><b>页面诊断视图：</b>展示页面类型、OCR 区域、布局块、阅读顺序和低置信区域，支持用户纠正。</li><li><b>转换质量报告：</b>完成后列出需要检查的页码、原因和局部预览，而不是只显示成功。</li><li><b>仅重做问题页：</b>用户调整策略后可只重跑选中页面，不必重新转换整本书。</li><li><b>设备自适应：</b>根据 WebGPU 可用性、内存压力和历史耗时动态调节并发与分辨率。</li><li><b>转换预设：</b>小说、论文、教材、古籍、漫画/图文书分别使用不同默认策略。</li></ul>
+</section>
+<section class="card"><h2>十、最终建议</h2>
+<p><b>最值得优先投入的三项工作：</b></p>
+<ol><li><b>页面级智能路由 + 混合区域 OCR：</b>减少重复识别，是最直接且不必牺牲质量的提速路径。</li><li><b>有界并行流水线 + Worker/模型复用：</b>降低等待和初始化成本，同时控制浏览器内存。</li><li><b>质量门控 + 局部升级：</b>把重模型预算集中给真正困难的页面，建立速度与质量的闭环。</li></ol>
+<div class="callout good">建议将项目的技术目标定义为：<b>不是“每页都用最快模型”，而是“每页只做足够且必要的计算；任何质量风险都能被检测并局部补救”。</b> 这比单纯替换模型或降低输入分辨率更有长期价值。</div>
+<p class="muted">报告版本：2026-11-30 · 项目：Peteliao/yezhou · 分析口径：公开 README / 模型清单 / 架构能力；源码级验证需在可访问的最新提交上继续完成。</p>
+</section>
+</main><footer>页舟（yezhou）性能与算法优化建议 · 单文件 HTML · 可离线打开、打印或另存为 PDF</footer>
+</body></html>

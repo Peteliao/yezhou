@@ -26,6 +26,9 @@ export interface PdfPageProfile {
   route: PageRoute;
   nativeLength: number;
   nativeQuality: number;
+  printableRatio: number;
+  glyphAnomalyRate: number;
+  repeatedCharRatio: number;
   hasImage: boolean;
   imageAreaRatio: number;
   textAreaRatio: number;
@@ -105,6 +108,30 @@ export interface ConversionStageTimings {
   packagingMs: number;
 }
 
+export type PageQualityFlag =
+  | "native-low-quality"
+  | "native-glyph-anomalies"
+  | "ocr-low-confidence"
+  | "layout-fallback"
+  | "ocr-fallback"
+  | "empty-text"
+  | "page-error";
+
+export interface PageDiagnostic {
+  pageNumber: number;
+  route: PageRoute;
+  needsOcr: boolean;
+  layoutAnalyzed: boolean;
+  mode: "reflow" | "image";
+  nativeLength: number;
+  nativeQuality: number;
+  ocrConfidence: number;
+  lowConfidenceLines: number;
+  prefetched: boolean;
+  flags: PageQualityFlag[];
+  timings: ConversionStageTimings;
+}
+
 export interface ConversionMetrics {
   ocrPages: number;
   ocrRegions: number;
@@ -113,6 +140,8 @@ export interface ConversionMetrics {
   averageOcrMs: number;
   layoutFallbackPages: number;
   ocrFallbackPages: number;
+  prefetchedPages: number;
+  pageDiagnostics: PageDiagnostic[];
   timings: ConversionStageTimings;
 }
 
