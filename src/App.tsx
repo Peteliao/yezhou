@@ -23,6 +23,7 @@ import {
   LoaderCircle,
   LockKeyhole,
   PackageCheck,
+  QrCode,
   RotateCcw,
   Sailboat,
   ScanText,
@@ -93,6 +94,7 @@ const DEFAULT_SETTINGS: ConversionSettings = {
   pagesPerSection: 20,
   includeCover: true,
   removeTrailingInfo: true,
+  removeQrCodes: true,
   verticalMode: "ask",
   scriptMode: "keep",
   outputFormat: "epub",
@@ -888,6 +890,9 @@ export default function App() {
                   )}
 
                   <div className="settings-group">
+                    <SettingRow icon={<QrCode size={17} />} title="自动移除二维码" description="本地识别并清除页面、插图和封面中的二维码，默认开启">
+                      <Toggle checked={settings.removeQrCodes} onChange={(value) => updateSetting("removeQrCodes", value)} disabled={busy} label="自动移除二维码" />
+                    </SettingRow>
                     <SettingRow icon={<BookMarked size={17} />} title="包含封面" description={analysis?.coverBlob ? "使用 PDF 首页作为电子书封面" : "PDF 首页不可用，将生成文字封面"}>
                       <Toggle checked={settings.includeCover} onChange={(value) => updateSetting("includeCover", value)} disabled={busy} label="包含封面" />
                     </SettingRow>

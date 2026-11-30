@@ -80,6 +80,7 @@ export interface ConversionSettings {
   pagesPerSection: number;
   includeCover: boolean;
   removeTrailingInfo: boolean;
+  removeQrCodes: boolean;
   verticalMode: VerticalMode;
   scriptMode: ScriptMode;
   outputFormat: EbookFormat;

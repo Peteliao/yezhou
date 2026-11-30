@@ -54,6 +54,7 @@ import {
 } from "./algorithms";
 import { convertedLanguage, createScriptConverter, type ScriptConverter } from "./script";
 import { EBOOK_FORMATS, buildChapterPackageEntries, convertEpubToFormat } from "./ebook-formats";
+import { removeQrCodesFromBlob, removeQrCodesFromCanvas } from "./qr-removal";
 
 type OcrModule = typeof import("./ocr");
 
@@ -822,6 +823,14 @@ async function addHybridBook(
       if (activePageDiagnostic) activePageDiagnostic.timings[stage] += elapsedMs;
     }
   };
+  const qrCleanedCanvases = new WeakSet<HTMLCanvasElement>();
+  const cleanQrCodes = async (canvas: HTMLCanvasElement | null | undefined) => {
+    if (!canvas || !settings.removeQrCodes || qrCleanedCanvases.has(canvas)) return;
+    throwIfAborted(signal);
+    await measure("renderMs", () => removeQrCodesFromCanvas(canvas));
+    throwIfAborted(signal);
+    qrCleanedCanvases.add(canvas);
+  };
   const ocrRuns: Array<{ confidence: number; elapsedMs: number }> = [];
   const figureAssets = new Map<string, FigureAsset>();
   const figureManifest = new Set<string>();
@@ -1201,12 +1210,14 @@ async function addHybridBook(
               canvases.add(corrected);
             }
           }
+          await cleanQrCodes(ocrCanvas);
         }
         let layoutCanvas = ocrCanvas;
         if (allowLayout && !layoutCanvas) {
           const rendered = await measure("renderMs", () => renderPdfPageCanvas(pdfPage, { targetWidth: 1000 }));
           layoutCanvas = rendered.canvas;
           canvases.add(layoutCanvas);
+          await cleanQrCodes(layoutCanvas);
         }
         const layoutDetector = allowLayout ? await measure("layoutMs", () => ensureLayout()) : null;
         if (layoutDetector && layoutCanvas) {
@@ -1283,6 +1294,7 @@ async function addHybridBook(
                 const higher = await measure("renderMs", () => renderPdfPageCanvas(pdfPage, { dpi: Math.min(210, ocrDpi + 30) }));
                 activeCanvas = higher.canvas;
                 canvases.add(activeCanvas);
+                await cleanQrCodes(activeCanvas);
                 metrics.retriedPages += 1;
                 const retried = await recognizeWithEngine(engine, activeCanvas, textPage, regions, profile, useRegions);
                 const retriedCer = module.estimateOcrCer(textPage.lines, retried.lines.filter((line) => line.source === "ocr"));
@@ -1358,6 +1370,7 @@ async function addHybridBook(
                 if (!engine) throw error;
                 const retry = await measure("renderMs", () => renderPdfPageCanvas(pdfPage, { dpi: Math.max(120, ocrDpi - 30) }));
                 canvases.add(retry.canvas);
+                await cleanQrCodes(retry.canvas);
                 const useRegions = !fullPageScan && regions.some((region) => OCR_TEXT_LABELS.has(region.label));
                 const retried = await recognizeWithEngine(engine, retry.canvas, textPage, regions, profile, useRegions);
                 lines = retried.lines;
@@ -1455,10 +1468,12 @@ async function addHybridBook(
             exportCanvas = scaleCanvasForExport(rendered.canvas, targetWidth, targetHeight);
             canvases.add(exportCanvas);
           }
+          await cleanQrCodes(exportCanvas);
         }
         const collectFigure = async (block: Exclude<LayoutBlock, { kind: "text" | "caption" }>) => {
           if (!exportCanvas) throw new Error("插图导出画布不可用");
           const original = findEmbeddedFigure(embeddedImages, block.region);
+          if (original) await cleanQrCodes(original.canvas);
           let figure = await cropFigure(exportCanvas, block.region, pageNumber, figures.length, block.kind === "figure" ? convertScript(block.caption) : "", original);
           const duplicate = figureAssets.get(figure.hash);
           if (duplicate) {
@@ -1653,7 +1668,12 @@ export async function convertPdfToEbook(
     if (!entries.length) throw new Error("PDF 中没有可转换的内容");
 
     if (settings.includeCover) {
-      const coverImage = result.coverImage ?? (analysis.coverBlob ? { file: "images/cover.jpg", blob: analysis.coverBlob } : null);
+      let coverImage = result.coverImage ?? (analysis.coverBlob ? { file: "images/cover.jpg", blob: analysis.coverBlob } : null);
+      if (coverImage && settings.removeQrCodes) {
+        throwIfAborted(signal);
+        coverImage = { ...coverImage, blob: await removeQrCodesFromBlob(coverImage.blob) };
+        throwIfAborted(signal);
+      }
       if (coverImage) zip.file(`OEBPS/${coverImage.file}`, coverImage.blob, { compression: "STORE" });
       zip.file("OEBPS/cover.xhtml", coverXhtml(settings.title, settings.author, coverImage?.file ?? null, settings.language), { compression: "DEFLATE" });
     }
