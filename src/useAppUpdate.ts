@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { deployedVersionIsNewer, fetchDeployedVersion } from "./lib/app-update";
 
-const UPDATE_CHECK_INTERVAL_MS = 60_000;
+const UPDATE_CHECK_INTERVAL_MS = 10_000;
 
 export function useAppUpdate(): string | null {
   const [availableVersion, setAvailableVersion] = useState<string | null>(null);
