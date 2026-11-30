@@ -354,6 +354,44 @@ summary:focus-visible {
   background: #fbe6e9;
 }
 
+.update-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 22px 0 18px;
+  padding: 12px 14px;
+  color: #3559b8;
+  border: 1px solid #cfdcf8;
+  border-radius: 11px;
+  background: #f2f6ff;
+  font-size: 12px;
+}
+
+.update-banner > svg {
+  flex-shrink: 0;
+}
+
+.update-banner span {
+  flex: 1;
+}
+
+.update-banner button {
+  flex-shrink: 0;
+  min-height: 32px;
+  padding: 0 12px;
+  color: #fff;
+  border: 0;
+  border-radius: 8px;
+  background: var(--blue);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.update-banner button:hover {
+  background: #294ca6;
+}
+
 .upload-workbench {
   display: grid;
   grid-template-columns: minmax(0, 1.65fr) minmax(310px, 0.85fr);

@@ -1,11 +1,12 @@
 {
   "name": "yezhou",
   "private": true,
-  "version": "2.0.2",
+  "version": "2.0.3",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "version:check": "node tools/check-version-bump.mjs",
     "preview": "vite preview",
     "typecheck": "tsc -b --pretty false",
     "test": "tsx --test src/lib/*.test.ts",

@@ -39,6 +39,7 @@ import { convertPdfToEbook } from "./lib/epub";
 import { pageNeedsOcr } from "./lib/algorithms";
 import { version } from "../package.json";
 import { EBOOK_FORMATS } from "./lib/ebook-formats";
+import { useAppUpdate } from "./useAppUpdate";
 import {
   clearLayoutModelCache,
   clearPaddleModelCache,
@@ -286,6 +287,7 @@ export default function App() {
   const [modelProgress, setModelProgress] = useState<{ message: string; percent: number | null } | null>(null);
   const [autoPreparingModels, setAutoPreparingModels] = useState(false);
   const [verticalPrompt, setVerticalPrompt] = useState<{ page: number; source: "analysis" | "ocr" } | null>(null);
+  const availableVersion = useAppUpdate();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const abortRef = useRef<AbortController | null>(null);
   const modelAbortRef = useRef<AbortController | null>(null);
@@ -687,6 +689,13 @@ export default function App() {
       </header>
 
       <main className="main-content">
+        {availableVersion && (
+          <div className="update-banner" role="status">
+            <Sparkles size={17} />
+            <span>发现新版本 v{availableVersion}，刷新页面即可使用。</span>
+            <button type="button" onClick={() => window.location.reload()}>立即刷新</button>
+          </div>
+        )}
         <section className="workbench-hero">
           <div className="hero-copy">
             <div className="eyebrow"><span /> LOCAL EBOOK WORKBENCH</div>

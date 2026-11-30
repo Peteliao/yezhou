@@ -19,10 +19,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
+      - name: Verify every commit increments the app version
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ -n "$BEFORE_SHA" ]; then
+            npm run version:check "$BEFORE_SHA" "$GITHUB_SHA"
+          else
+            npm run version:check
+          fi
       - run: npm ci
       - run: npm test
       - run: npm run build
