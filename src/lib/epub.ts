@@ -46,6 +46,7 @@ import {
 import type { OcrRunMetrics, PageOcrEngine } from "./ocr";
 import {
   chooseOcrDpi,
+  inferHeadingLevel,
   orderLinesGeometrically,
   pageNeedsOcr,
   textQuality,
@@ -55,6 +56,7 @@ import {
 import { convertedLanguage, createScriptConverter, type ScriptConverter } from "./script";
 import { EBOOK_FORMATS, buildChapterPackageEntries, convertEpubToFormat } from "./ebook-formats";
 import { removeQrCodesFromBlob, removeQrCodesFromCanvas } from "./qr-removal";
+import { buildNavigationEntries, preparePageHeadings } from "./navigation";
 
 type OcrModule = typeof import("./ocr");
 
@@ -62,6 +64,7 @@ interface Chapter {
   title: string;
   pageNumber: number;
   file: string;
+  anchor?: string;
   lines: PdfLine[];
 }
 
@@ -157,17 +160,6 @@ function chapterTitle(start: number, end: number): string {
   return start === end ? `第 ${start} 页` : `第 ${start}–${end} 页`;
 }
 
-function mergeTocWithOutline(entries: TocEntry[], outline: PdfAnalysis["outline"]): TocEntry[] {
-  if (outline.length < 2 || !entries.length) return entries;
-  const merged: TocEntry[] = [];
-  for (const item of outline) {
-    const target = entries.find((entry) => entry.page >= item.page) ?? entries.at(-1);
-    if (!target) continue;
-    merged.push({ title: item.title, page: item.page, file: target.file, level: item.level });
-  }
-  return merged.length >= 2 ? merged : entries;
-}
-
 function splitTextIntoChapters(pages: PdfTextPage[]): Chapter[] {
   const chapters: Chapter[] = [];
   const fontSize = bodyFontSize(pages);
@@ -180,9 +172,9 @@ function splitTextIntoChapters(pages: PdfTextPage[]): Chapter[] {
 
   for (const page of pages) {
     for (const line of page.lines) {
-      if (isChapterHeading(line, fontSize)) {
+      if (isChapterHeading(line, fontSize) && inferHeadingLevel(line) <= 1) {
         flush();
-        current = { title: line.text.trim(), pageNumber: page.pageNumber, file: "", lines: [] };
+        current = { title: line.text.trim(), pageNumber: page.pageNumber, file: "", anchor: line.tocId, lines: [] };
       } else {
         current ??= { title: chapterTitle(page.pageNumber, page.pageNumber), pageNumber: page.pageNumber, file: "", lines: [] };
         current.lines.push(line);
@@ -210,15 +202,13 @@ function splitTextIntoChapters(pages: PdfTextPage[]): Chapter[] {
 }
 
 function textChapterXhtml(title: string, chapter: Chapter, bodySize: number, language: string): string {
-  const paragraphs = linesToParagraphs(chapter.lines, bodySize)
-    .map((paragraph) => `<p>${escapeXml(paragraph)}</p>`)
-    .join("\n");
+  const paragraphs = textLinesToHtml(chapter.lines, bodySize);
   return `${XML_DECLARATION}
 <html xmlns="${XHTML_NS}" xmlns:epub="${EPUB_NS}" xml:lang="${escapeXml(language)}">
 <head><meta charset="utf-8" /><title>${escapeXml(title)}</title><link rel="stylesheet" type="text/css" href="../styles/book.css" /></head>
 <body>
   <section class="chapter" data-source-page="${chapter.pageNumber}">
-    <h1>${escapeXml(chapter.title)}</h1>
+    <h1${chapter.anchor ? ` id="${escapeXml(chapter.anchor)}"` : ""}>${escapeXml(chapter.title)}</h1>
     ${paragraphs}
   </section>
 </body>
@@ -238,8 +228,9 @@ function textLinesToHtml(lines: PdfLine[], bodySize: number): string {
     const heading = line.headingLevel !== undefined ? line.headingLevel > 0 : isChapterHeading(line, bodySize);
     if (heading) {
       flush();
-      const level = Math.min(4, Math.max(2, (line.headingLevel ?? 1) + 1));
-      output.push(`<h${level}>${escapeXml(line.text.trim())}</h${level}>`);
+      const level = Math.min(4, Math.max(1, line.headingLevel ?? inferHeadingLevel(line)));
+      const id = line.tocId ? ` id="${escapeXml(line.tocId)}"` : "";
+      output.push(`<h${level}${id}>${escapeXml(line.text.trim())}</h${level}>`);
     } else {
       paragraphLines.push(line);
     }
@@ -310,9 +301,20 @@ const TEXT_CSS = `@charset "UTF-8";
 body { margin: 5%; font-family: "Noto Serif SC", "Songti SC", "STSong", Georgia, serif; line-height: 1.9; color: #252820; background: #fffef9; }
 h1 { font-size: 1.55em; line-height: 1.35; margin: 1.8em 0 1.2em; font-weight: 600; text-align: center; }
 h2 { font-size: 1.2em; line-height: 1.45; margin: 1.4em 0 .8em; font-weight: 600; }
+h3 { font-size: 1.08em; line-height: 1.5; margin: 1.2em 0 .6em; font-weight: 600; }
+h4 { font-size: 1em; line-height: 1.5; margin: 1em 0 .5em; font-weight: 600; }
 p { margin: 0 0 .85em; text-indent: 2em; orphans: 3; widows: 3; }
 .chapter { break-before: page; }
 .reflow-page { break-before: page; }
+nav.toc { line-height: 1.65; }
+nav.toc h1 { margin-bottom: 1.4em; }
+nav.toc .toc-list { margin: 0; padding-left: 1.6em; }
+nav.toc .toc-cover { margin: 0 0 1em; text-indent: 0; }
+nav.toc .toc-list ol { margin: .25em 0 .6em; padding-left: 1.4em; }
+nav.toc li { margin: .38em 0; padding-left: .15em; break-inside: avoid; }
+nav.toc li::marker { color: #65705f; font-variant-numeric: tabular-nums; }
+nav.toc a { text-decoration: none; }
+nav.toc a:hover { text-decoration: underline; }
 a { color: #2f5d46; }`;
 
 const IMAGE_CSS = `@charset "UTF-8";
@@ -351,20 +353,24 @@ function navigationTree(entries: TocEntry[]): NavigationNode[] {
   return roots;
 }
 
+function navigationHref(entry: TocEntry): string {
+  return `${entry.file}${entry.anchor ? `#${entry.anchor}` : ""}`;
+}
+
 function navigationItems(nodes: NavigationNode[]): string {
   return nodes.map((node) =>
-    `<li><a href="${escapeXml(node.entry.file)}">${escapeXml(node.entry.title)}</a>${node.children.length ? `<ol>${navigationItems(node.children)}</ol>` : ""}</li>`,
+    `<li><a href="${escapeXml(navigationHref(node.entry))}">${escapeXml(node.entry.title)}</a>${node.children.length ? `<ol>${navigationItems(node.children)}</ol>` : ""}</li>`,
   ).join("\n");
 }
 
 function navigationXhtml(entries: TocEntry[], includeCover: boolean, language: string): string {
-  const coverItem = includeCover ? '<li><a href="cover.xhtml">封面</a></li>' : "";
+  const coverItem = includeCover ? '<p class="toc-cover"><a href="cover.xhtml">封面</a></p>' : "";
   const items = navigationItems(navigationTree(entries));
   return `${XML_DECLARATION}
 <html xmlns="${XHTML_NS}" xmlns:epub="${EPUB_NS}" xml:lang="${escapeXml(language)}">
 <head><meta charset="utf-8" /><title>目录</title><link rel="stylesheet" type="text/css" href="styles/book.css" /></head>
 <body>
-  <nav epub:type="toc" id="toc"><h1>目录</h1><ol>${coverItem}${items}</ol></nav>
+  <nav epub:type="toc" id="toc" class="toc"><h1>目录</h1>${coverItem}<ol class="toc-list">${items}</ol></nav>
   ${includeCover ? '<nav epub:type="landmarks" hidden="hidden"><ol><li><a epub:type="cover" href="cover.xhtml">封面</a></li></ol></nav>' : ""}
 </body>
 </html>`;
@@ -375,7 +381,7 @@ function ncxDocument(identifier: string, title: string, entries: TocEntry[]): st
   const render = (nodes: NavigationNode[]): string => nodes.map((node) => {
     playOrder += 1;
     const order = playOrder;
-    return `<navPoint id="navpoint-${order}" playOrder="${order}"><navLabel><text>${escapeXml(node.entry.title)}</text></navLabel><content src="${escapeXml(node.entry.file)}" />${node.children.length ? `<navMap>${render(node.children)}</navMap>` : ""}</navPoint>`;
+    return `<navPoint id="navpoint-${order}" playOrder="${order}"><navLabel><text>${escapeXml(node.entry.title)}</text></navLabel><content src="${escapeXml(navigationHref(node.entry))}" />${node.children.length ? `<navMap>${render(node.children)}</navMap>` : ""}</navPoint>`;
   }).join("\n");
   const points = render(navigationTree(entries));
   const depth = Math.max(1, ...entries.map((entry) => (entry.level ?? 1) - Math.min(...entries.map((item) => item.level ?? 1)) + 1));
@@ -486,10 +492,19 @@ async function addTextBook(
     };
   });
   const bodySize = bodyFontSize(pages);
-  const chapters = splitTextIntoChapters(applyOutlineHeadings(pages, analysis.outline));
-  const entries = mergeTocWithOutline(
-    chapters.map((chapter) => ({ title: chapter.title, page: chapter.pageNumber, file: chapter.file })),
+  const preparedPages = applyOutlineHeadings(pages, analysis.outline).map((page) => preparePageHeadings(page, bodySize));
+  const chapters = splitTextIntoChapters(preparedPages);
+  const fallbackEntries = chapters.map((chapter) => ({
+    title: chapter.title,
+    page: chapter.pageNumber,
+    file: chapter.file,
+    anchor: chapter.anchor,
+  }));
+  const entries = buildNavigationEntries(
+    preparedPages,
     analysis.outline,
+    fallbackEntries,
+    new Set(preparedPages.map((page) => page.pageNumber)),
   );
 
   for (const [index, chapter] of chapters.entries()) {
@@ -795,6 +810,8 @@ async function addHybridBook(
   const totalPages = doc.numPages - (settings.removeTrailingInfo && analysis.hasTrailingInfoPage ? 1 : 0);
   if (totalPages <= 0) throw new Error("PDF 中没有可转换的内容");
   const pageEntries: TocEntry[] = [];
+  const processedPages: PdfTextPage[] = [];
+  const reflowPages = new Set<number>();
   const manifest: string[] = [];
   const spine: string[] = [];
   let detector: Awaited<ReturnType<typeof createLayoutDetector>> | null = null;
@@ -1192,7 +1209,7 @@ async function addHybridBook(
             if (!isAbortError(error)) embeddedImages = [];
           }
         }
-        const allowLayout = settings.layoutAnalysis && !(fullPageScan && settings.mode !== "reflow")
+        const allowLayout = settings.layoutAnalysis && settings.mode !== "image"
           && (profile.route !== "native" || profile.figures.length > 0);
         if (needsOcr) {
           const rendered = await measure("renderMs", () => renderPdfPageCanvas(pdfPage, { dpi: ocrDpi }));
@@ -1431,12 +1448,16 @@ async function addHybridBook(
           ? orderLinesByLayout(orderedPage, regions)
           : withLineGaps(orderLinesGeometrically(lines, normalizedPage.width, normalizedPage.height));
         normalizedPage = { ...normalizedPage, lines };
+        normalizedPage = applyOutlineHeadings([normalizedPage], analysis.outline)[0];
+        const preparedPage = preparePageHeadings(normalizedPage, globalBodySize);
+        lines = preparedPage.lines;
+        normalizedPage = preparedPage;
         const hasText = meaningfulLength(lines.map((line) => line.text).join("\n")) > 0;
         let mode: "reflow" | "image" = "image";
         let plan: LayoutPlan | null = null;
         const allowVerticalReflow = verticalDetected && settings.verticalMode === "horizontal";
         if (!preserveVertical && hasText && (settings.mode !== "image" || allowVerticalReflow)) {
-          if (settings.layoutAnalysis && !layoutFailed && !fullPageScan) {
+          if (settings.layoutAnalysis && !layoutFailed) {
             if (pageLayoutFailed || !regions.length) {
               mode = settings.mode === "reflow" || profile.route === "native" ? "reflow" : "image";
             } else {
@@ -1453,6 +1474,7 @@ async function addHybridBook(
         }
         diagnostic.mode = mode;
         if (!hasText) diagnostic.flags.push("empty-text");
+        processedPages.push(normalizedPage);
 
         let figures: FigureAsset[] = [];
         const hasFigureBlocks = plan?.blocks.some((block) => block.kind !== "text" && block.kind !== "caption") ?? false;
@@ -1558,6 +1580,7 @@ async function addHybridBook(
           spine.push(`<itemref idref="page-${pageNumber}" />`);
         }
         pageEntries.push({ title: `第 ${pageNumber} 页`, page: pageNumber, file: pageFile });
+        if (mode === "reflow") reflowPages.add(pageNumber);
       } catch (error) {
         throwIfAborted(signal);
         if (isAbortError(error) || isMemoryError(error)) throw error;
@@ -1619,7 +1642,7 @@ async function addHybridBook(
   metrics.averageOcrMs = ocrRuns.length
     ? ocrRuns.reduce((total, run) => total + run.elapsedMs, 0) / ocrRuns.length
     : 0;
-  const entries = mergeTocWithOutline(sections, analysis.outline);
+  const entries = buildNavigationEntries(processedPages, analysis.outline, sections, reflowPages);
   const mode = hasReflow && hasImage ? "mixed" : hasImage ? "image" : "reflow";
   return { entries, manifest: manifest.join("\n"), spine: spine.join("\n"), warnings, metrics, mode, pageCount: totalPages, coverImage };
 }

@@ -966,12 +966,20 @@ export function estimateEffectiveDpi(
   return Math.round(Math.min(imageWidth / (actualWidth / 72), imageHeight / (actualHeight / 72)));
 }
 
+export function inferHeadingLevel(line: AlgorithmLine): number {
+  if ((line.headingLevel ?? 0) > 0) return line.headingLevel!;
+  const text = line.text.trim();
+  if (/^(第\s*[0-9零〇一二三四五六七八九十百千万两\s]+\s*[章卷部篇集回]|[一二三四五六七八九十百千万两]+[、.．]\s*\S|chapter\s+([0-9]+|[ivxlcdm]+|one|two|three|four|five|six|seven|eight|nine|ten)\b|part\s+([0-9]+|[ivxlcdm]+|one|two|three|four|five|six|seven|eight|nine|ten)\b)/i.test(text)) return 1;
+  if (/^(第\s*[0-9零〇一二三四五六七八九十百千万两\s]+\s*[节讲课]|\d+[.、]\s*\S|\d+\.\d+\b|section\s+([0-9]+|[ivxlcdm]+|[a-z])\b)/i.test(text)) return 2;
+  return line.layoutTitle ? 2 : 1;
+}
+
 export function isHeadingLine(line: AlgorithmLine, bodySize: number): boolean {
   const text = line.text.trim();
   if (!text || text.length > 90) return false;
   if ((line.headingLevel ?? 0) > 0) return true;
   if (line.layoutTitle) return true;
-  const explicit = /^(第\s*[0-9零〇一二三四五六七八九十百千万两]+\s*[章节卷部篇集]|chapter\s+([0-9]+|[ivxlcdm]+|one|two|three|four|five|six|seven|eight|nine|ten)\b|contents?\b|序言|序\s*$|前言|引言|楔子|尾声|后记|参考文献|索引)/i.test(text);
+  const explicit = /^(第\s*[0-9零〇一二三四五六七八九十百千万两\s]+\s*[章节卷部篇集讲课]|[一二三四五六七八九十百千万两]+[、.．]\s*\S|chapter\s+([0-9]+|[ivxlcdm]+|one|two|three|four|five|six|seven|eight|nine|ten)\b|section\s+([0-9]+|[ivxlcdm]+|[a-z])\b|contents?\b|序言|序\s*$|前言|引言|楔子|尾声|后记|参考文献|索引)/i.test(text);
   if (explicit) return true;
   if (line.fontSize >= bodySize * 1.28) return true;
   return Boolean(line.bold && line.fontSize >= bodySize * 1.05 && (line.centered || text.length <= 20));

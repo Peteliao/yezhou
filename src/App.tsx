@@ -395,8 +395,9 @@ export default function App() {
         author: nextAnalysis.author,
         language: nextAnalysis.detectedLanguage ?? "zh-CN",
         ocr: nextAnalysis.pageProfiles.some((profile) => pageNeedsOcr(profile.route, profile.nativeLength, profile.nativeQuality)),
-        layoutAnalysis: nextAnalysis.pageProfiles.some((profile) => profile.route === "mixed")
-          || (nextAnalysis.kind === "text" && nextAnalysis.hasIllustrations),
+        layoutAnalysis: nextAnalysis.kind !== "text"
+          || nextAnalysis.hasIllustrations
+          || nextAnalysis.pageProfiles.some((profile) => profile.route === "mixed"),
         ocrLanguage: nextAnalysis.detectedLanguage?.startsWith("en")
           ? "en"
           : nextAnalysis.detectedLanguage?.startsWith("ja")
@@ -768,7 +769,7 @@ export default function App() {
               <div className="intake-heading"><span><Sparkles size={18} /></span><div><small>SMART INTAKE</small><h2>一本书，三种整理方式</h2></div></div>
               <div className="capability-list">
                 <div><span><BookOpenText size={18} /></span><div><strong>纯文字智能重排</strong><p>自动分章、目录与书籍元数据。</p></div></div>
-                <div><span><ScanText size={18} /></span><div><strong>扫描页飞桨 OCR</strong><p>生成隐藏但可搜索的文字层。</p></div></div>
+                <div><span><ScanText size={18} /></span><div><strong>扫描页 OCR 与重排</strong><p>识别图中文字，安全页改为可自适应排版。</p></div></div>
                 <div><span><Image size={18} /></span><div><strong>插图与复杂版面保留</strong><p>安全页裁图重排，复杂页保留原版。</p></div></div>
               </div>
               <button type="button" className="model-manager-entry" onClick={() => setModelOpen(true)} disabled={busy}>

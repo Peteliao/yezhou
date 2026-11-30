@@ -188,10 +188,14 @@ export function orderLinesByLayout(page: PdfTextPage, regions: LayoutRegion[]): 
       distantLength += original.text.replace(/\s/g, "").length;
       continue;
     }
-    const line = { ...original };
-    line.layoutTitle = TITLE_LABELS.has(match.region.label)
+    const title = TITLE_LABELS.has(match.region.label)
       && match.region.score >= 0.45
-      && line.text.trim().length <= 90;
+      && original.text.trim().length <= 90;
+    const line = {
+      ...original,
+      layoutTitle: title,
+      headingLevel: title ? original.headingLevel ?? (match.region.label === "doc_title" ? 1 : 2) : original.headingLevel,
+    };
     const group = groups.get(match.region) ?? [];
     group.push(line);
     groups.set(match.region, group);
@@ -287,9 +291,11 @@ export function planPageLayout(page: PdfTextPage, regions: LayoutRegion[]): Layo
     }
     const match = findRegion(line, textRegions, page);
     if (match && (match.overlap >= 0.06 || match.distance <= 0.12)) {
+      const title = TITLE_LABELS.has(match.region.label) && match.region.score >= 0.45 && line.text.trim().length <= 90;
       const orderedLine = {
         ...line,
-        layoutTitle: TITLE_LABELS.has(match.region.label) && match.region.score >= 0.45 && line.text.trim().length <= 90,
+        layoutTitle: title,
+        headingLevel: title ? line.headingLevel ?? (match.region.label === "doc_title" ? 1 : 2) : line.headingLevel,
       };
       const group = textGroups.get(match.region) ?? [];
       group.push(orderedLine);

@@ -99,6 +99,7 @@ export interface TocEntry {
   page: number;
   file: string;
   level?: number;
+  anchor?: string;
 }
 
 export interface ConversionStageTimings {

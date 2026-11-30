@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { planPageLayout, type LayoutRegion } from "./layout";
+import { orderLinesByLayout, planPageLayout, type LayoutRegion } from "./layout";
 import type { PdfLine, PdfTextPage } from "./pdf";
 
 function line(text: string, x: number, y: number): PdfLine {
@@ -46,6 +46,42 @@ test("unmatched captions are retained as independent blocks", () => {
   const plan = planPageLayout(page, [region("figure_title", 2, 0.1, 0.65, 0.3, 0.08)]);
   assert.equal(plan.safeToReflow, true);
   assert.ok(plan.blocks.some((block) => block.kind === "caption" && block.text === "图 3 独立说明"));
+});
+
+test("full-page scan text remains reflowable and layout titles retain their hierarchy", () => {
+  const page: PdfTextPage = {
+    pageNumber: 42,
+    width: 600,
+    height: 800,
+    lines: [line("第 一 章", 0.3, 0.1), line("一群乌鸦", 0.3, 0.16), line("普鲁推着自行车向前走。", 0.15, 0.3)],
+  };
+  const regions = [
+    region("doc_title", 1, 0.2, 0.08, 0.6, 0.12),
+    region("text", 2, 0.1, 0.24, 0.8, 0.4),
+  ];
+  const ordered = orderLinesByLayout(page, regions);
+  assert.deepEqual(ordered.slice(0, 2).map((entry) => entry.headingLevel), [1, 1]);
+  const plan = planPageLayout({ ...page, lines: ordered }, regions);
+  assert.equal(plan.safeToReflow, true);
+  assert.deepEqual(plan.blocks.map((block) => block.kind), ["text", "text"]);
+  assert.ok(plan.blocks.every((block) => block.kind === "text"));
+});
+
+test("scanned illustration pages separate figures from searchable text", () => {
+  const page: PdfTextPage = {
+    pageNumber: 6,
+    width: 600,
+    height: 800,
+    lines: [line("普鲁推着自行车向前走。", 0.15, 0.75), line("图 1 森林入口", 0.3, 0.12)],
+  };
+  const plan = planPageLayout(page, [
+    region("text", 1, 0.1, 0.68, 0.8, 0.16),
+    region("image", 2, 0.1, 0.2, 0.8, 0.44),
+    region("figure_title", 3, 0.25, 0.12, 0.5, 0.06),
+  ]);
+  assert.equal(plan.safeToReflow, true);
+  assert.ok(plan.blocks.some((block) => block.kind === "figure"));
+  assert.ok(plan.blocks.some((block) => block.kind === "text" && block.lines.some((entry) => entry.text.includes("普鲁"))));
 });
 
 test("obvious model column inversions are corrected by geometry", () => {

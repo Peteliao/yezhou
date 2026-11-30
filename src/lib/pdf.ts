@@ -38,6 +38,7 @@ export interface PdfLine extends AlgorithmLine {
   gapAfter: number;
   headingLevel?: number;
   outlineTitle?: string;
+  tocId?: string;
 }
 
 export interface PdfTextPage {
