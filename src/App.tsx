@@ -97,6 +97,11 @@ function requiredModelsFor(settings: ConversionSettings, analysis: PdfAnalysis |
   return required;
 }
 
+function formatDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return "0 ms";
+  return ms >= 1000 ? `${(ms / 1000).toFixed(ms >= 10_000 ? 0 : 1)} s` : `${Math.round(ms)} ms`;
+}
+
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -890,6 +895,11 @@ export default function App() {
                     {result.metrics.ocrPages > 0 && (
                       <div className="result-metrics">
                         OCR {result.metrics.ocrPages} 页 · 平均置信度 {Math.round(result.metrics.averageOcrConfidence * 100)}% · 平均 {Math.round(result.metrics.averageOcrMs)} ms/页
+                      </div>
+                    )}
+                    {Object.values(result.metrics.timings).some((value) => value > 0) && (
+                      <div className="result-metrics">
+                        耗时 · 解析 {formatDuration(result.metrics.timings.parseMs)} · 版面 {formatDuration(result.metrics.timings.layoutMs)} · OCR {formatDuration(result.metrics.timings.ocrMs)} · 渲染 {formatDuration(result.metrics.timings.renderMs)} · 打包 {formatDuration(result.metrics.timings.packagingMs)}
                       </div>
                     )}
                     <a className="primary-button download-button" href={downloadUrl} download={result.filename}><Download size={19} /> 下载 {resultFormatLabel}</a>

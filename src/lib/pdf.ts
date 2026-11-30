@@ -199,13 +199,22 @@ export interface EmbeddedPageImage {
   };
 }
 
-interface PdfImageObject {
+export interface PdfPageAnalysis {
+  textPage: PdfTextPage;
+  profile: PdfPageProfile;
+  language: string | null;
+  operatorList: PdfOperatorList | null;
+  imageObjects: Map<string, Promise<PdfImageObject | null>>;
+}
+
+export interface PdfImageObject {
   width: number;
   height: number;
   kind: number;
   data: Uint8Array | Uint8ClampedArray;
 }
 
+type PdfOperatorList = Awaited<ReturnType<PDFPageProxy["getOperatorList"]>>;
 type Point = [number, number];
 type Quad = [Point, Point, Point, Point];
 type Transform = [number, number, number, number, number, number];
@@ -502,16 +511,21 @@ export async function inspectPageImages(
   textContent?: TextContent,
   textPage?: PdfTextPage,
   signal?: AbortSignal,
+  operatorList?: PdfOperatorList | null,
+  imageObjects?: Map<string, Promise<PdfImageObject | null>>,
 ): Promise<PageImageInfo> {
   void nativeLength;
   try {
     throwIfAborted(signal);
-    const operators = await withPdfTimeout(page.getOperatorList(), PDF_OPERATION_TIMEOUT_MS, "PDF 页面指令读取超时", signal);
+    const operators = operatorList === undefined
+      ? await withPdfTimeout(page.getOperatorList(), PDF_OPERATION_TIMEOUT_MS, "PDF 页面指令读取超时", signal)
+      : operatorList;
+    if (!operators) return emptyPageImageInfo();
     throwIfAborted(signal);
     const viewport = page.getViewport({ scale: 1 });
     const rawViewport = page.getViewport({ scale: 1, rotation: 0 });
     const images: PaintedImage[] = [];
-    const objectCache = new Map<string, Promise<ImageObjectInfo | null>>();
+    const objectCache = imageObjects ?? new Map<string, Promise<PdfImageObject | null>>();
     let transform = IDENTITY_TRANSFORM;
     const stack: Transform[] = [];
     for (let index = 0; index < operators.fnArray.length; index += 1) {
@@ -528,7 +542,7 @@ export async function inspectPageImages(
           const id = String(args[0]);
           let pending = objectCache.get(id);
           if (!pending) {
-            pending = getPdfObject<ImageObjectInfo>(page, id);
+            pending = getPdfObject<PdfImageObject>(page, id);
             objectCache.set(id, pending);
           }
           image = await pending;
@@ -687,10 +701,16 @@ export async function extractEmbeddedPageImages(
   page: PDFPageProxy,
   signal?: AbortSignal,
   seenHashes?: Set<string>,
+  operatorList?: PdfOperatorList | null,
+  imageObjects?: Map<string, Promise<PdfImageObject | null>>,
 ): Promise<EmbeddedPageImage[]> {
-  const operators = await abortable(page.getOperatorList(), signal);
+  const operators = operatorList === undefined
+    ? await abortable(page.getOperatorList(), signal)
+    : operatorList;
+  if (!operators) return [];
   const viewport = page.getViewport({ scale: 1 });
   const canvases = new Map<string, HTMLCanvasElement>();
+  const objectCache = imageObjects ?? new Map<string, Promise<PdfImageObject | null>>();
   const hashes = new Map<string, string>();
   const images: EmbeddedPageImage[] = [];
   let transform: Transform = IDENTITY_TRANSFORM;
@@ -712,7 +732,12 @@ export async function extractEmbeddedPageImages(
       if (boxArea(box) <= 0) continue;
       let canvas = canvases.get(id);
       if (!canvas) {
-        const image = await getPdfObject<PdfImageObject>(page, id);
+        let pending = objectCache.get(id);
+        if (!pending) {
+          pending = getPdfObject<PdfImageObject>(page, id);
+          objectCache.set(id, pending);
+        }
+        const image = await pending;
         canvas = image ? embeddedImageCanvas(image) ?? undefined : undefined;
         if (canvas) {
           canvases.set(id, canvas);
@@ -743,18 +768,30 @@ export async function profilePdfPage(
   page: PDFPageProxy,
   pageNumber: number,
   signal?: AbortSignal,
-): Promise<{ textPage: PdfTextPage; profile: PdfPageProfile; language: string | null }> {
+): Promise<PdfPageAnalysis> {
+  const operatorPromise = withPdfTimeout(page.getOperatorList(), PDF_OPERATION_TIMEOUT_MS, "PDF 页面指令读取超时", signal);
+  void operatorPromise.catch(() => undefined);
   const content = await withPdfTimeout(page.getTextContent(), PDF_OPERATION_TIMEOUT_MS, "PDF 文字提取超时", signal);
   const textPage = await extractPageLines(page, pageNumber, signal, content);
   throwIfAborted(signal);
+  let operatorList: PdfOperatorList | null = null;
+  try {
+    operatorList = await operatorPromise;
+  } catch (error) {
+    throwIfAborted(signal);
+    void error;
+  }
   const text = textPage.lines.map((line) => line.text).join("\n");
   const nativeLength = meaningfulLength(text);
   const nativeQuality = textQuality(text);
-  const imageInfo = await inspectPageImages(page, nativeLength, content, textPage, signal);
+  const imageObjects = new Map<string, Promise<PdfImageObject | null>>();
+  const imageInfo = await inspectPageImages(page, nativeLength, content, textPage, signal, operatorList, imageObjects);
   const route = routePage({ nativeLength, nativeQuality, ...imageInfo });
   return {
     textPage,
     language: content.lang ?? null,
+    operatorList,
+    imageObjects,
     profile: {
       pageNumber,
       route,

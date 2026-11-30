@@ -97,6 +97,14 @@ export interface TocEntry {
   level?: number;
 }
 
+export interface ConversionStageTimings {
+  parseMs: number;
+  layoutMs: number;
+  ocrMs: number;
+  renderMs: number;
+  packagingMs: number;
+}
+
 export interface ConversionMetrics {
   ocrPages: number;
   ocrRegions: number;
@@ -105,6 +113,7 @@ export interface ConversionMetrics {
   averageOcrMs: number;
   layoutFallbackPages: number;
   ocrFallbackPages: number;
+  timings: ConversionStageTimings;
 }
 
 export interface ConversionResult {

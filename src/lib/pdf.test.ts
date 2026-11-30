@@ -76,6 +76,32 @@ test("unresolved PDF image objects time out without blocking page analysis", { t
   assert.ok(performance.now() - startedAt < 4_000);
 });
 
+test("page inspection reuses operator lists and decoded image objects", async () => {
+  const operators = { fnArray: [OPS.paintImageXObject], argsArray: [["img_p0_0"]] };
+  let operatorCalls = 0;
+  let objectCalls = 0;
+  const page = {
+    getOperatorList: async () => {
+      operatorCalls += 1;
+      return operators;
+    },
+    getTextContent: async () => ({ items: [], styles: {} }),
+    getViewport: () => ({ width: 600, height: 800, transform: [1, 0, 0, 1, 0, 0] }),
+    objs: {
+      get: (_id: string, onResolve: (object: unknown) => void) => {
+        objectCalls += 1;
+        onResolve({ width: 1200, height: 1600, kind: 1, data: new Uint8Array() });
+      },
+    },
+  } as unknown as PDFPageProxy;
+  const imageObjects = new Map();
+  const first = await inspectPageImages(page, 0, undefined, undefined, undefined, operators, imageObjects);
+  const second = await inspectPageImages(page, 0, undefined, undefined, undefined, operators, imageObjects);
+  assert.equal(operatorCalls, 0);
+  assert.equal(objectCalls, 1);
+  assert.deepEqual(first, second);
+});
+
 test("sparse analysis profiles summarize sampled pages instead of empty slots", () => {
   const profile = (pageNumber: number, nativeLength: number, hasImage: boolean): PdfPageProfile => ({
     pageNumber,

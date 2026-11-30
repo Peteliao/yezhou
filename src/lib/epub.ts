@@ -5,6 +5,7 @@ import type {
   ConversionProgress,
   ConversionResult,
   ConversionSettings,
+  ConversionStageTimings,
   EbookFormat,
   PdfAnalysis,
   PdfPageProfile,
@@ -41,7 +42,14 @@ import {
   type LayoutRegion,
 } from "./layout";
 import type { OcrRunMetrics, PageOcrEngine } from "./ocr";
-import { chooseOcrDpi, orderLinesGeometrically, pageNeedsOcr, textQuality, textSimilarity, withLineGaps } from "./algorithms";
+import {
+  chooseOcrDpi,
+  orderLinesGeometrically,
+  pageNeedsOcr,
+  textQuality,
+  textSimilarity,
+  withLineGaps,
+} from "./algorithms";
 import { convertedLanguage, createScriptConverter, type ScriptConverter } from "./script";
 import { EBOOK_FORMATS, buildChapterPackageEntries, convertEpubToFormat } from "./ebook-formats";
 
@@ -78,6 +86,13 @@ const EPUB_NS = "http://www.idpf.org/2007/ops";
 const XHTML_NS = "http://www.w3.org/1999/xhtml";
 const OCR_INFERENCE_TIMEOUT_MS = 60_000;
 const OCR_INITIALIZATION_TIMEOUT_MS = 60_000;
+const EMPTY_TIMINGS: ConversionStageTimings = {
+  parseMs: 0,
+  layoutMs: 0,
+  ocrMs: 0,
+  renderMs: 0,
+  packagingMs: 0,
+};
 const EMPTY_METRICS: ConversionMetrics = {
   ocrPages: 0,
   ocrRegions: 0,
@@ -86,7 +101,12 @@ const EMPTY_METRICS: ConversionMetrics = {
   averageOcrMs: 0,
   layoutFallbackPages: 0,
   ocrFallbackPages: 0,
+  timings: EMPTY_TIMINGS,
 };
+
+function createEmptyMetrics(): ConversionMetrics {
+  return { ...EMPTY_METRICS, timings: { ...EMPTY_TIMINGS } };
+}
 const OCR_TEXT_LABELS = new Set([
   "abstract", "algorithm", "aside_text", "content", "doc_title", "footnote",
   "paragraph_title", "reference", "reference_content", "table", "formula", "text", "vision_footnote", "figure_title",
@@ -461,7 +481,7 @@ async function addTextBook(
   }
 
   const { manifest, spine } = buildChapterPackageEntries(chapters);
-  return { entries, manifest, spine, warnings, metrics: EMPTY_METRICS, mode: "reflow", pageCount: pages.length };
+  return { entries, manifest, spine, warnings, metrics: createEmptyMetrics(), mode: "reflow", pageCount: pages.length };
 }
 
 function canvasToBlob(canvas: HTMLCanvasElement, type: string, quality?: number): Promise<Blob> {
@@ -773,7 +793,15 @@ async function addHybridBook(
   let hasReflow = false;
   let hasImage = false;
   let coverImage: BookResult["coverImage"] = null;
-  const metrics: ConversionMetrics = { ...EMPTY_METRICS };
+  const metrics = createEmptyMetrics();
+  const measure = async <T>(stage: keyof ConversionStageTimings, task: () => Promise<T>): Promise<T> => {
+    const startedAt = performance.now();
+    try {
+      return await task();
+    } finally {
+      metrics.timings[stage] += performance.now() - startedAt;
+    }
+  };
   const ocrRuns: Array<{ confidence: number; elapsedMs: number }> = [];
   const figureAssets = new Map<string, FigureAsset>();
   const figureManifest = new Set<string>();
@@ -966,46 +994,49 @@ async function addHybridBook(
         })
         .sort((a, b) => a.readingOrder - b.readingOrder)
       : [];
+    const recognizeRegion = async (region: LayoutRegion): Promise<PdfLine[]> => {
+      let crop = cropCanvasRegion(canvas, region);
+      try {
+        let recognized: PdfLine[];
+        try {
+          recognized = await abortable(withTimeout(
+            recognizeCanvas(engine, crop, region.width * textPage.width, region.height * textPage.height, textPage.pageNumber),
+            OCR_INFERENCE_TIMEOUT_MS,
+            "OCR 区域识别超时",
+          ), signal);
+        } catch (error) {
+          throwIfAborted(signal);
+          if (isAbortError(error) || isMemoryError(error)) throw error;
+          const reduced = document.createElement("canvas");
+          reduced.width = Math.max(1, Math.round(crop.width * 0.75));
+          reduced.height = Math.max(1, Math.round(crop.height * 0.75));
+          const context = reduced.getContext("2d");
+          if (!context) throw error;
+          context.fillStyle = "#fff";
+          context.fillRect(0, 0, reduced.width, reduced.height);
+          context.drawImage(crop, 0, 0, reduced.width, reduced.height);
+          crop.width = 1;
+          crop.height = 1;
+          crop = reduced;
+          metrics.retriedPages += 1;
+          recognized = await abortable(withTimeout(
+            recognizeCanvas(engine, crop, region.width * textPage.width, region.height * textPage.height, textPage.pageNumber),
+            OCR_INFERENCE_TIMEOUT_MS,
+            "OCR 区域识别重试超时",
+          ), signal);
+        }
+        metrics.ocrRegions += 1;
+        return offsetOcrLines(recognized, region, textPage.width, textPage.height);
+      } finally {
+        crop.width = 1;
+        crop.height = 1;
+      }
+    };
     let ocrLines: PdfLine[] = [];
     if (regionCandidates.length) {
       for (const region of regionCandidates) {
         throwIfAborted(signal);
-        let crop = cropCanvasRegion(canvas, region);
-        try {
-          let recognized: PdfLine[];
-          try {
-            recognized = await abortable(withTimeout(
-              recognizeCanvas(engine, crop, region.width * textPage.width, region.height * textPage.height, textPage.pageNumber),
-              OCR_INFERENCE_TIMEOUT_MS,
-              "OCR 区域识别超时",
-            ), signal);
-          } catch (error) {
-            throwIfAborted(signal);
-            if (isAbortError(error) || isMemoryError(error)) throw error;
-            const reduced = document.createElement("canvas");
-            reduced.width = Math.max(1, Math.round(crop.width * 0.75));
-            reduced.height = Math.max(1, Math.round(crop.height * 0.75));
-            const context = reduced.getContext("2d");
-            if (!context) throw error;
-            context.fillStyle = "#fff";
-            context.fillRect(0, 0, reduced.width, reduced.height);
-            context.drawImage(crop, 0, 0, reduced.width, reduced.height);
-            crop.width = 1;
-            crop.height = 1;
-            crop = reduced;
-            metrics.retriedPages += 1;
-            recognized = await abortable(withTimeout(
-              recognizeCanvas(engine, crop, region.width * textPage.width, region.height * textPage.height, textPage.pageNumber),
-              OCR_INFERENCE_TIMEOUT_MS,
-              "OCR 区域识别重试超时",
-            ), signal);
-          }
-          ocrLines.push(...offsetOcrLines(recognized, region, textPage.width, textPage.height));
-          metrics.ocrRegions += 1;
-        } finally {
-          crop.width = 1;
-          crop.height = 1;
-        }
+        ocrLines.push(...await recognizeRegion(region));
       }
     } else if (!useRegions) {
       ocrLines = await abortable(withTimeout(
@@ -1053,7 +1084,7 @@ async function addHybridBook(
         });
         page = await doc.getPage(pageNumber);
         const pdfPage = page;
-        const profiled = await profilePdfPage(pdfPage, pageNumber, signal);
+        const profiled = await measure("parseMs", () => profilePdfPage(pdfPage, pageNumber, signal));
         let textPage = applyOutlineHeadings([profiled.textPage], analysis.outline)[0];
         const profile = profiled.profile;
         const needsOcr = settings.ocr && pageNeedsOcr(profile.route, profile.nativeLength, profile.nativeQuality);
@@ -1070,7 +1101,7 @@ async function addHybridBook(
         const fullPageScan = profile.route === "ocr" && profile.imageAreaRatio >= 0.65;
         if (fullPageScan || profile.figures.length || (settings.layoutAnalysis && profile.route !== "native")) {
           try {
-            embeddedImages = await extractEmbeddedPageImages(pdfPage, signal);
+            embeddedImages = await extractEmbeddedPageImages(pdfPage, signal, undefined, profiled.operatorList, profiled.imageObjects);
           } catch (error) {
             throwIfAborted(signal);
             if (!isAbortError(error)) embeddedImages = [];
@@ -1079,7 +1110,7 @@ async function addHybridBook(
         const allowLayout = settings.layoutAnalysis && !(fullPageScan && settings.mode !== "reflow")
           && (profile.route !== "native" || profile.figures.length > 0);
         if (needsOcr) {
-          const rendered = await renderPdfPageCanvas(pdfPage, { dpi: ocrDpi });
+          const rendered = await measure("renderMs", () => renderPdfPageCanvas(pdfPage, { dpi: ocrDpi }));
           ocrCanvas = rendered.canvas;
           canvases.add(ocrCanvas);
           if (fullPageScan) {
@@ -1097,16 +1128,16 @@ async function addHybridBook(
         }
         let layoutCanvas = ocrCanvas;
         if (allowLayout && !layoutCanvas) {
-          const rendered = await renderPdfPageCanvas(pdfPage, { targetWidth: 1000 });
+          const rendered = await measure("renderMs", () => renderPdfPageCanvas(pdfPage, { targetWidth: 1000 }));
           layoutCanvas = rendered.canvas;
           canvases.add(layoutCanvas);
         }
-        const layoutDetector = allowLayout ? await ensureLayout() : null;
+        const layoutDetector = allowLayout ? await measure("layoutMs", () => ensureLayout()) : null;
         if (layoutDetector && layoutCanvas) {
           try {
             let layoutPage: Awaited<ReturnType<typeof detectLayoutPage>>;
             try {
-              layoutPage = await detectLayoutPage(layoutDetector, pdfPage, pageNumber, layoutCanvas, signal, textPage);
+              layoutPage = await measure("layoutMs", () => detectLayoutPage(layoutDetector, pdfPage, pageNumber, layoutCanvas, signal, textPage));
             } catch (error) {
               throwIfAborted(signal);
               if (isAbortError(error)) throw error;
@@ -1121,8 +1152,9 @@ async function addHybridBook(
               });
               await disposeLayoutDetector(layoutDetector);
               detector = null;
-              detector = await createLayoutDetector(reportLayoutProgress, totalPages, signal, "wasm");
-              layoutPage = await detectLayoutPage(detector, pdfPage, pageNumber, layoutCanvas, signal, textPage);
+              const fallbackDetector = await createLayoutDetector(reportLayoutProgress, totalPages, signal, "wasm");
+              detector = fallbackDetector;
+              layoutPage = await measure("layoutMs", () => detectLayoutPage(fallbackDetector, pdfPage, pageNumber, layoutCanvas, signal, textPage));
             }
             textPage = layoutPage.textPage;
             regions = layoutPage.regions;
@@ -1147,6 +1179,7 @@ async function addHybridBook(
 
         let lines = textPage.lines;
         if (needsOcr && ocrCanvas) {
+          const ocrStartedAt = performance.now();
           let engine = await ensureOcr();
           if (engine) {
             try {
@@ -1164,7 +1197,7 @@ async function addHybridBook(
               ocrModule = module;
               let cer = module.estimateOcrCer(textPage.lines, run.lines.filter((line) => line.source === "ocr"));
               if (cer > 0.25 && ocrDpi < 210 && !useRegions) {
-                const higher = await renderPdfPageCanvas(pdfPage, { dpi: Math.min(210, ocrDpi + 30) });
+                const higher = await measure("renderMs", () => renderPdfPageCanvas(pdfPage, { dpi: Math.min(210, ocrDpi + 30) }));
                 activeCanvas = higher.canvas;
                 canvases.add(activeCanvas);
                 metrics.retriedPages += 1;
@@ -1237,7 +1270,7 @@ async function addHybridBook(
                 }
                 engine = await ensureOcr();
                 if (!engine) throw error;
-                const retry = await renderPdfPageCanvas(pdfPage, { dpi: Math.max(120, ocrDpi - 30) });
+                const retry = await measure("renderMs", () => renderPdfPageCanvas(pdfPage, { dpi: Math.max(120, ocrDpi - 30) }));
                 canvases.add(retry.canvas);
                 const useRegions = !fullPageScan && regions.some((region) => OCR_TEXT_LABELS.has(region.label));
                 const retried = await recognizeWithEngine(engine, retry.canvas, textPage, regions, profile, useRegions);
@@ -1265,6 +1298,7 @@ async function addHybridBook(
           } else {
             metrics.ocrFallbackPages += 1;
           }
+          metrics.timings.ocrMs += performance.now() - ocrStartedAt;
         }
 
         let normalizedPage: PdfTextPage = { ...textPage, lines };
@@ -1316,7 +1350,7 @@ async function addHybridBook(
           if (pageOriginal) {
             exportCanvas = pageOriginal;
           } else {
-            const rendered = await renderPdfPageCanvas(pdfPage, { dpi: settings.dpi });
+            const rendered = await measure("renderMs", () => renderPdfPageCanvas(pdfPage, { dpi: settings.dpi }));
             canvases.add(rendered.canvas);
             exportCanvas = scaleCanvasForExport(rendered.canvas, targetWidth, targetHeight);
             canvases.add(exportCanvas);
@@ -1505,6 +1539,7 @@ export async function convertPdfToEbook(
       : null;
     zip.file("OEBPS/content.opf", opfDocument(identifier, settings.title, settings.author, settings.language, modified, result.manifest, result.spine, result.mode === "image", settings.includeCover, coverHref, file.name), { compression: "DEFLATE" });
 
+    const packagingStartedAt = performance.now();
     onProgress({ stage: "packaging", percent: 86, currentPage: entries.length, totalPages: entries.length, message: "正在整理电子书内容" });
     const epubBlob = await zip.generateAsync(
       { type: "blob", mimeType: "application/epub+zip", compression: "DEFLATE", compressionOptions: { level: 3 }, streamFiles: true },
@@ -1519,6 +1554,7 @@ export async function convertPdfToEbook(
         language: settings.language,
       }, onProgress, signal);
     warnings.push(...exported.warnings);
+    result.metrics.timings.packagingMs += performance.now() - packagingStartedAt;
     onProgress({ stage: "done", percent: 100, currentPage: result.pageCount, totalPages: result.pageCount, message: "转换完成" });
     return {
       blob: exported.blob,
